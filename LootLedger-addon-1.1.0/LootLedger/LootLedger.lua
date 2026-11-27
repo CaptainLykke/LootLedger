@@ -483,13 +483,33 @@ local function knownNames()
   local seen, t = {}, {}
   local function add(n) if n and n ~= "" and not seen[n] then seen[n] = true tinsert(t, n) end end
   for _, n in ipairs(raidNames()) do add(n) end
-  for n in pairs(guildSet) do add(n) end
   for n in pairs(db.core) do add(n) end
   for n in pairs(db.players or {}) do add(n) end
   for a, m in pairs(db.alts) do add(a) add(m) end
   for _, e in ipairs(db.entries) do if e.who then add(e.who) end end
   table.sort(t)
   return t
+end
+
+-- typed name entry (used instead of long menus)
+local namePick
+StaticPopupDialogs["LOOTLEDGER_NAME"] = {
+  text = "%s", button1 = ACCEPT, button2 = CANCEL,
+  hasEditBox = 1, maxLetters = 40,
+  OnAccept = function(self)
+    local n = (self.editBox:GetText() or ""):match("^%s*(.-)%s*$")
+    if n ~= "" and namePick then namePick(n) end
+  end,
+  EditBoxOnEnterPressed = function(self)
+    local n = (self:GetText() or ""):match("^%s*(.-)%s*$")
+    if n ~= "" and namePick then namePick(n) end
+    self:GetParent():Hide()
+  end,
+  timeout = 0, whileDead = 1, hideOnEscape = 1,
+}
+local function askName(title, onPick)
+  namePick = onPick
+  StaticPopup_Show("LOOTLEDGER_NAME", title)
 end
 
 local function nameMenu(names, onPick)
@@ -521,6 +541,8 @@ local function assignItems(e)
     tinsert(m, { text = o[2], notCheckable = true, func = function() setOutcome(e, o[1]) refresh() end })
   end
   for _, x in ipairs(nameMenu(knownNames(), function(n) assign(e, n) refresh() end)) do tinsert(m, x) end
+  tinsert(m, { text = "Other name ...", notCheckable = true,
+    func = function() CloseDropDownMenus() askName("Name of the player:", function(n) assign(e, n) refresh() end) end })
   return m
 end
 
@@ -552,7 +574,12 @@ local function playerMenu(name)
   local m = {
     { text = name .. (main ~= name and (" (alt of " .. main .. ")") or ""), isTitle = true, notCheckable = true },
     { text = "Is alt of ...", hasArrow = true, notCheckable = true,
-      menuList = nameMenu(others, function(n) setAlt(name, n) refresh() end) },
+      menuList = (function()
+        local sub = nameMenu(others, function(n) setAlt(name, n) refresh() end)
+        tinsert(sub, { text = "Other name ...", notCheckable = true,
+          func = function() CloseDropDownMenus() askName("Main character of " .. name .. ":", function(n) setAlt(name, n) refresh() end) end })
+        return sub
+      end)() },
   }
   if main ~= name then
     tinsert(m, { text = "Remove alt link", notCheckable = true, func = function() db.alts[name] = nil refresh() end })
@@ -1331,7 +1358,7 @@ local function createUI()
     prev = b
   end
   f.importBtn = mkBtn(80, "Import", "TOPRIGHT", f, "TOPRIGHT", -20, -44, function() showImport() end)
-  f.byPlayerBtn = mkBtn(96, "By player", "TOPRIGHT", f, "TOPRIGHT", -106, -44, function()
+  f.byPlayerBtn = mkBtn(96, "By player", "TOPRIGHT", f, "TOPRIGHT", -20, -72, function()
     nav(function()
       state.tab = (state.tab == "player") and "log" or "player"
       state.day, state.zone, state.player, state.alt = nil, nil, nil, nil
@@ -2578,15 +2605,6 @@ function G.leave()
   refresh()
 end
 
--- guild owners' names for the member menu (mains only)
-local function mainsKnown()
-  local seen, out = {}, {}
-  for _, n in ipairs(knownNames()) do
-    local m = mainOf(n)
-    if not seen[m] then seen[m] = true tinsert(out, m) end
-  end
-  return out
-end
 
 -- panel for the Guild tab
 function G.panel()
@@ -2610,7 +2628,7 @@ function G.panel()
   })
   if isOwner() then
     setBtn(1, "Add council member ...", function()
-      showMenu(nameMenu(mainsKnown(), function(n) G.setCouncil(n, true) end))
+      askName("Name of the council member (main character):", function(n) G.setCouncil(n, true) end)
     end)
   else
     setBtn(1)
