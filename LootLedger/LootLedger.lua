@@ -1,4 +1,4 @@
--- LootLedger 0.4.0 - WotLK 3.3.5a
+-- LootLedger 0.6.0 - WotLK 3.3.5a
 -- Loot master tool: track loot, call MS/OS via raid warning, collect /roll,
 -- announce the winner. Guild/core members winning a roll go to Loot Council.
 
@@ -6,7 +6,7 @@ local ADDON = "LootLedger"
 local db
 local ROWS, ROWH = 9, 22
 -- tab: "log" | "player"; log nav: state.day > state.zone; player nav: state.player
-local state = { tab = "log" }
+local state = { tab = "home" }
 local lastBoss = "Unknown"
 local seenCount = {}            -- runtime only: items already captured per corpse
 local roll                      -- active round {e=, mode=, rolls={}, allowed=}
@@ -15,6 +15,7 @@ local guildSet = {}
 local f, menuFrame
 local list = {}
 local refresh
+local showImport   -- defined in the import section
 local PREFIX = "|cff33ff99LootLedger|r: "
 
 local function msg(t) DEFAULT_CHAT_FRAME:AddMessage(PREFIX .. t) end
@@ -513,22 +514,138 @@ StaticPopupDialogs["LOOTLEDGER_ADDALT"] = {
 ---------------------------------------------------------------------
 -- List building (date > raid > items | players > items)
 ---------------------------------------------------------------------
+---------------------------------------------------------------------
+-- Classes, specs and colors
+---------------------------------------------------------------------
+local CLASS_NAMES = {
+  WARRIOR = "Warrior", PALADIN = "Paladin", HUNTER = "Hunter", ROGUE = "Rogue", PRIEST = "Priest",
+  DEATHKNIGHT = "Death Knight", SHAMAN = "Shaman", MAGE = "Mage", WARLOCK = "Warlock", DRUID = "Druid",
+}
+local CLASS_ORDER = { "WARRIOR", "PALADIN", "HUNTER", "ROGUE", "PRIEST", "DEATHKNIGHT", "SHAMAN", "MAGE", "WARLOCK", "DRUID" }
+local SPECS = {
+  WARRIOR = { "Arms", "Fury", "Protection" },
+  PALADIN = { "Holy", "Protection", "Retribution" },
+  HUNTER = { "Beast Mastery", "Marksmanship", "Survival" },
+  ROGUE = { "Assassination", "Combat", "Subtlety" },
+  PRIEST = { "Discipline", "Holy", "Shadow" },
+  DEATHKNIGHT = { "Blood", "Frost", "Unholy" },
+  SHAMAN = { "Elemental", "Enhancement", "Restoration" },
+  MAGE = { "Arcane", "Fire", "Frost" },
+  WARLOCK = { "Affliction", "Demonology", "Destruction" },
+  DRUID = { "Balance", "Feral", "Restoration" },
+}
+local CLASS_RGB = {
+  WARRIOR = { 0.78, 0.61, 0.43 }, PALADIN = { 0.96, 0.55, 0.73 }, HUNTER = { 0.67, 0.83, 0.45 },
+  ROGUE = { 1.00, 0.96, 0.41 }, PRIEST = { 1.00, 1.00, 1.00 }, DEATHKNIGHT = { 0.77, 0.12, 0.23 },
+  SHAMAN = { 0.00, 0.44, 0.87 }, MAGE = { 0.41, 0.80, 0.94 }, WARLOCK = { 0.58, 0.51, 0.79 },
+  DRUID = { 1.00, 0.49, 0.04 },
+}
+local DIALOG_BACKDROP = {
+  bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+  edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+  tile = true, tileSize = 32, edgeSize = 32,
+  insets = { left = 11, right = 12, top = 12, bottom = 11 },
+}
+local PANEL_BACKDROP = {
+  bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+  edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+  tile = true, tileSize = 16, edgeSize = 16,
+  insets = { left = 4, right = 4, top = 4, bottom = 4 },
+}
+
+local function hexOf(token)
+  local c = token and CLASS_RGB[token]
+  if not c then return "|cffffffff" end
+  return string.format("|cff%02x%02x%02x", math.floor(c[1] * 255 + 0.5),
+    math.floor(c[2] * 255 + 0.5), math.floor(c[3] * 255 + 0.5))
+end
+
+local function pinfo(main)
+  db.players = db.players or {}
+  local p = db.players[main]
+  if not p then p = {} db.players[main] = p end
+  return p
+end
+
+local function playerInfo(main)
+  return (db.players and db.players[main]) or {}
+end
+
+local function nameColored(name)
+  return hexOf(playerInfo(mainOf(name)).class) .. name .. "|r"
+end
+
+local function specValid(cls, spec)
+  for _, s in ipairs(SPECS[cls] or {}) do if s == spec then return true end end
+  return false
+end
+
+-- Make an alt the main: the other alts and the old main follow, data moves along
+local function promoteMain(name)
+  local old = mainOf(name)
+  if name == old then return end
+  for a, m in pairs(db.alts) do
+    if m == old then db.alts[a] = name end
+  end
+  db.alts[name] = nil
+  db.alts[old] = name
+  if db.core[old] then db.core[old] = nil db.core[name] = true end
+  if db.players and db.players[old] then
+    db.players[name] = db.players[old]
+    db.players[old] = nil
+  end
+  msg(name .. " is now the main. " .. old .. " is counted as an alt.")
+end
+
+local function classMenu(p)
+  local m = { { text = "Class of " .. p, isTitle = true, notCheckable = true } }
+  for _, tok in ipairs(CLASS_ORDER) do
+    tinsert(m, { text = hexOf(tok) .. CLASS_NAMES[tok] .. "|r", notCheckable = true, func = function()
+      local pi = pinfo(p)
+      pi.class = tok
+      if pi.spec and not specValid(tok, pi.spec) then pi.spec = nil end
+      CloseDropDownMenus()
+      refresh()
+    end })
+  end
+  return m
+end
+
+local function specMenu(p)
+  local cls = playerInfo(p).class
+  if not cls then msg("Set the class first (Class button).") return nil end
+  local m = { { text = "Spec of " .. p, isTitle = true, notCheckable = true } }
+  for _, s in ipairs(SPECS[cls]) do
+    tinsert(m, { text = s, notCheckable = true, func = function()
+      pinfo(p).spec = s
+      CloseDropDownMenus()
+      refresh()
+    end })
+  end
+  return m
+end
+
+---------------------------------------------------------------------
+-- UI helpers and rows
+---------------------------------------------------------------------
+local OUTCOME_TEXT = {
+  DE = "|cffa070ffDisenchanted|r", Vendor = "|cffd0a050Sold (vendor)|r", BoE = "|cff8fbfffBoE / kept|r",
+}
+
+local function showIf(o, c) if c then o:Show() else o:Hide() end end
+
 local function modeText(e)
   if e.mode == "MS" then return "|cff40ff40MS|r" end
   if e.mode == "OS" then return "|cffff8000OS|r" end
   return "|cff808080-|r"
 end
 
-local OUTCOME_TEXT = {
-  DE = "|cffa070ffDisenchanted|r", Vendor = "|cffd0a050Sold (vendor)|r", BoE = "|cff8fbfffBoE / kept|r",
-}
-
 local function recipientText(e)
   if e.state == "assigned" then
     if e.outcome then return OUTCOME_TEXT[e.outcome] or e.outcome end
     local m = mainOf(e.who)
-    local s = e.who
-    if m ~= e.who then s = m .. " |cffff8000(" .. e.who .. ")|r" end
+    local s = nameColored(m)
+    if m ~= e.who then s = s .. " |cffff8000(" .. e.who .. ")|r" end
     if e.guest then s = s .. " |cff808080[Pug]|r" end
     return s
   elseif e.state == "council" then return "|cffffd100Loot Council|r"
@@ -536,9 +653,21 @@ local function recipientText(e)
   return "|cff999999open|r"
 end
 
+local function countText(n, open)
+  local s = n .. (n == 1 and " item" or " items")
+  if open and open > 0 then s = s .. ", |cffff6060" .. open .. " open|r" end
+  return s
+end
+
 local function buildList()
   list = {}
-  if state.tab == "player" then
+  local tab = state.tab
+  if tab == "loot" then
+    for i = #db.entries, 1, -1 do
+      local e = db.entries[i]
+      if e.state ~= "assigned" then tinsert(list, { type = "item", e = e }) end
+    end
+  elseif tab == "player" then
     if not state.player then
       local agg = {}
       local function slot(m)
@@ -553,6 +682,7 @@ local function buildList()
         end
       end
       for m in pairs(db.core) do slot(m) end
+      for m in pairs(db.players or {}) do slot(m) end
       local names = {}
       for m in pairs(agg) do tinsert(names, m) end
       table.sort(names)
@@ -560,49 +690,63 @@ local function buildList()
     else
       for i = #db.entries, 1, -1 do
         local e = db.entries[i]
-        if e.who and not e.guest and mainOf(e.who) == state.player then tinsert(list, { type = "item", e = e }) end
+        if e.who and not e.guest and mainOf(e.who) == state.player then
+          tinsert(list, { type = "item", e = e })
+        end
       end
     end
-    return
-  end
-  if not state.day then
-    local map = {}
-    for _, e in ipairs(db.entries) do
-      local d = map[e.day]
-      if not d then d = { type = "day", day = e.day, n = 0, open = 0 } map[e.day] = d tinsert(list, d) end
-      d.n = d.n + 1
-      if e.state ~= "assigned" then d.open = d.open + 1 end
-    end
-    table.sort(list, function(a, b) return a.day > b.day end)
-  elseif not state.zone then
-    local map = {}
-    for _, e in ipairs(db.entries) do
-      if e.day == state.day then
-        local z = map[e.zone]
-        if not z then z = { type = "zone", zone = e.zone, n = 0, open = 0, first = e.t } map[e.zone] = z tinsert(list, z) end
-        z.n = z.n + 1
-        if e.state ~= "assigned" then z.open = z.open + 1 end
+  elseif tab == "log" then
+    if not state.day then
+      local map = {}
+      for _, e in ipairs(db.entries) do
+        local d = map[e.day]
+        if not d then d = { type = "day", day = e.day, n = 0, open = 0 } map[e.day] = d tinsert(list, d) end
+        d.n = d.n + 1
+        if e.state ~= "assigned" then d.open = d.open + 1 end
       end
-    end
-    table.sort(list, function(a, b) return a.first < b.first end)
-  else
-    for i = #db.entries, 1, -1 do
-      local e = db.entries[i]
-      if e.day == state.day and e.zone == state.zone then tinsert(list, { type = "item", e = e }) end
+      table.sort(list, function(a, b) return a.day > b.day end)
+    elseif not state.zone then
+      local map = {}
+      for _, e in ipairs(db.entries) do
+        if e.day == state.day then
+          local z = map[e.zone]
+          if not z then z = { type = "zone", zone = e.zone, n = 0, open = 0, first = e.t } map[e.zone] = z tinsert(list, z) end
+          z.n = z.n + 1
+          if e.state ~= "assigned" then z.open = z.open + 1 end
+        end
+      end
+      table.sort(list, function(a, b) return a.first < b.first end)
+    else
+      for i = #db.entries, 1, -1 do
+        local e = db.entries[i]
+        if e.day == state.day and e.zone == state.zone then tinsert(list, { type = "item", e = e }) end
+      end
     end
   end
 end
 
-local function countText(n, open)
-  local s = n .. (n == 1 and " item" or " items")
-  if open and open > 0 then s = s .. ", |cffff6060" .. open .. " open|r" end
-  return s
+local function selInList()
+  if not state.sel then return false end
+  for _, d in ipairs(list) do
+    if d.type == "item" and d.e == state.sel then return true end
+  end
+  return false
+end
+
+-- keep an item selected so the action panel is always visible
+local function ensureSel()
+  if selInList() then return end
+  state.sel = nil
+  for _, d in ipairs(list) do
+    if d.type == "item" then state.sel = d.e break end
+  end
 end
 
 local function renderRow(r, d)
   r.d = d
   r.e = d.type == "item" and d.e or nil
-  r.badge:Hide(); r.whoBtn:EnableMouse(false)
+  r.badge:Hide()
+  r.whoBtn:EnableMouse(false)
   if d.type == "day" then
     r.item:SetText("|cffffd100" .. d.day .. "|r")
     r.who:SetText(countText(d.n, d.open))
@@ -611,7 +755,7 @@ local function renderRow(r, d)
     r.who:SetText(countText(d.n, d.open))
   elseif d.type == "player" then
     local main = d.name
-    r.item:SetText(main .. (db.core[main] and "  |cff40c0ff[Core]|r" or ""))
+    r.item:SetText(nameColored(main) .. (db.core[main] and "  |cff40c0ff[Core]|r" or ""))
     r.who:SetText(d.a.n .. " items (" .. d.a.ms .. " MS / " .. d.a.os .. " OS)")
   else
     local e = d.e
@@ -619,19 +763,19 @@ local function renderRow(r, d)
     r.badge.text:SetText(modeText(e))
     r.badge:Show()
     if state.tab == "player" then
-      local alt = e.who ~= mainOf(e.who) and ("|cffff8000Alt: " .. e.who .. "|r") or e.zone
-      r.who:SetText(e.day .. " " .. alt)
+      local alt = (e.who ~= mainOf(e.who)) and ("|cffff8000Alt: " .. e.who .. "|r") or (e.zone or "")
+      r.who:SetText((e.day or "") .. "  " .. alt)
     else
       r.who:SetText(recipientText(e))
       if e.state == "assigned" then r.whoBtn:EnableMouse(true) end
     end
   end
-  if r.e and r.e == state.sel and state.tab == "log" then r.sel:Show() else r.sel:Hide() end
+  showIf(r.sel, r.e ~= nil and r.e == state.sel and state.tab ~= "player")
   r:Show()
 end
 
 ---------------------------------------------------------------------
--- Detail panel
+-- Action panel (bottom): items, players, notes
 ---------------------------------------------------------------------
 local function setBtn(i, text, fn)
   local b = f.btn[i]
@@ -641,7 +785,6 @@ local function setBtn(i, text, fn)
   b:Show()
 end
 
--- lines: array of strings or {text=, who=}
 local function setLines(lines)
   for i = 1, 8 do
     local l, d = f.lines[i], lines[i]
@@ -654,50 +797,90 @@ local function setLines(lines)
   end
 end
 
-local function hidePanelButtons() setBtn(1); setBtn(2); setBtn(3) end
+local function hidePanelButtons()
+  for i = 1, 6 do setBtn(i) end
+end
+
+local function saveNotes()
+  if not f or not state.player or f.notesFor ~= state.player then return end
+  local t = f.notesBox:GetText() or ""
+  if t == "" then
+    if db.players and db.players[state.player] then db.players[state.player].notes = nil end
+  else
+    pinfo(state.player).notes = t
+  end
+end
 
 local function playerPanel()
   local p = state.player
+  showIf(f.notesFrame, p ~= nil)
   if not p then
     f.pTitle:SetText("Players")
-    setLines({ "Click a player to see every item they received (MS/OS, and whether it went to an alt).",
-               "Right-click a player for alt / core options." })
+    setLines({ "Click a player to see items, alts, class, spec and notes.",
+               "Right-click a player for quick options." })
     hidePanelButtons()
     return
   end
+  local pi = playerInfo(p)
   local alts = altsOf(p)
   local ms, os, onAlt = 0, 0, 0
   for _, d in ipairs(list) do
-    if d.e.mode == "MS" then ms = ms + 1 elseif d.e.mode == "OS" then os = os + 1 end
-    if d.e.who ~= p then onAlt = onAlt + 1 end
+    if d.type == "item" then
+      if d.e.mode == "MS" then ms = ms + 1 elseif d.e.mode == "OS" then os = os + 1 end
+      if d.e.who ~= p then onAlt = onAlt + 1 end
+    end
   end
-  f.pTitle:SetText(p .. (db.core[p] and "  |cff40c0ff[Core member]|r" or ""))
+  f.pTitle:SetText(nameColored(p) .. (db.core[p] and "  |cff40c0ff[Core]|r" or ""))
   setLines({
-    "Items: " .. #list .. "  (" .. ms .. " MS / " .. os .. " OS), " .. onAlt .. " on alts",
+    "Class: " .. (pi.class and CLASS_NAMES[pi.class] or "not set") .. "     Spec: " .. (pi.spec or "not set"),
+    "Items: " .. #list .. " (" .. ms .. " MS / " .. os .. " OS), " .. onAlt .. " on alts",
     "Alts: " .. (#alts > 0 and table.concat(alts, ", ") or "none"),
-    "Core members count as guild for the Loot Council (their alts too).",
+    "Core member: " .. (db.core[p] and "yes (counts as guild for the Loot Council)" or "no"),
   })
-  setBtn(1, db.core[p] and "Remove core" or "Mark as core", function() toggleCore(p) refresh() end)
-  setBtn(2, "Add alt ...", function() StaticPopup_Show("LOOTLEDGER_ADDALT", p, nil, p) end)
-  setBtn(3, "Remove alt ...", function()
-    if #alts == 0 then msg("No alts linked to " .. p .. ".") return end
-    showMenu(nameMenu(alts, function(a) db.alts[a] = nil refresh() end))
+  setBtn(1, "Class ...", function() showMenu(classMenu(p)) end)
+  setBtn(2, "Spec ...", function()
+    local m = specMenu(p)
+    if m then showMenu(m) end
   end)
+  setBtn(3, db.core[p] and "Remove core" or "Mark as core", function() toggleCore(p) refresh() end)
+  setBtn(4, "Add alt ...", function() StaticPopup_Show("LOOTLEDGER_ADDALT", p, nil, p) end)
+  if #alts > 0 then
+    setBtn(5, "Remove alt ...", function()
+      showMenu(nameMenu(alts, function(a) db.alts[a] = nil refresh() end))
+    end)
+    setBtn(6, "Make main ...", function()
+      local names = { p }
+      for _, a in ipairs(alts) do tinsert(names, a) end
+      showMenu(nameMenu(names, function(n)
+        promoteMain(n)
+        state.player = n
+        refresh()
+      end))
+    end)
+  else
+    setBtn(5)
+    setBtn(6)
+  end
+  if f.notesFor ~= p then
+    f.notesFor = p
+    f.notesBox:SetText(pi.notes or "")
+  end
 end
 
 local function updatePanel()
   if state.tab == "player" then return playerPanel() end
+  showIf(f.notesFrame, false)
   local e = state.sel
-  if not state.zone or not e or e.day ~= state.day or e.zone ~= state.zone then
+  if not e or not selInList() then
     f.pTitle:SetText("Select an item")
-    setLines({ "Click a date, then a raid, then an item.",
-               "New loot appears automatically while you are loot master in a 25-man raid.",
+    setLines({ "Click an item in the list to act on it.",
+               "New loot appears here automatically while you are loot master in a 25-man raid.",
                "Add by hand: /ll add [shift-click an item]" })
     hidePanelButtons()
     return
   end
   local t = e.link .. "  " .. modeText(e)
-  local info = "Boss: " .. (e.boss or "?") .. "   Time: " .. date("%H:%M", e.t) .. "   Raid: " .. e.zone
+  local info = "Boss: " .. (e.boss or "?") .. "   Time: " .. date("%d.%m. %H:%M", e.t) .. "   Raid: " .. (e.zone or "?")
   if e.state == "rolling" then
     local rt = sortedRolls()
     f.pTitle:SetText(t .. "  - " .. (e.mode or "?") .. " round, " .. #rt .. " rolls")
@@ -705,8 +888,8 @@ local function updatePanel()
     for i = 1, math.min(#rt, 7) do
       local r = rt[i]
       local main = mainOf(r.n)
-      lines[i] = { who = r.n, text = string.format("%d. %s - %d  [%s]%s", i, r.n, r.v, kindText(eligibleKind(r.n)),
-        main ~= r.n and ("  (alt of " .. main .. ")") or "") }
+      lines[i] = { who = r.n, text = string.format("%d. %s - %d  [%s]%s", i, nameColored(r.n), r.v,
+        kindText(eligibleKind(r.n)), main ~= r.n and ("  (alt of " .. main .. ")") or "") }
     end
     if #rt == 0 then lines[1] = "Waiting for /roll ..." end
     if roll and roll.allowed then lines[#lines + 1] = "|cffffd100Tie-break: only tied players count|r" end
@@ -714,7 +897,7 @@ local function updatePanel()
     setLines(lines)
     setBtn(1, "Evaluate", function() endRoll(e) end)
     setBtn(2, "Cancel", function() cancelRoll() refresh() end)
-    setBtn(3, "Assign ...", function() assignMenu(e) end)
+    setBtn(3, "Assign ...", function() showMenu(assignItems(e)) end)
   elseif e.state == "council" then
     f.pTitle:SetText(t .. "  - |cffffd100Loot Council|r" .. (e.best and (" (winning roll " .. e.best .. ")") or ""))
     local names = {}
@@ -722,28 +905,41 @@ local function updatePanel()
     table.sort(names)
     local lines = {}
     for i = 1, math.min(#names, 8) do
-      lines[i] = { who = names[i], text = names[i] .. ": " .. table.concat(e.posts[names[i]], " ") }
+      lines[i] = { who = names[i], text = nameColored(names[i]) .. ": " .. table.concat(e.posts[names[i]], " ") }
     end
     if #names == 0 then lines[1] = "Nothing posted yet. 'Call council' asks players to post their item." end
     setLines(lines)
     setBtn(1, "Call council", function() callCouncil(e) end)
-    setBtn(2, "Assign ...", function() assignMenu(e) end)
+    setBtn(2, "Assign ...", function() showMenu(assignItems(e)) end)
     setBtn(3, "Re-roll", function() resetEntry(e) refresh() end)
   elseif e.state == "assigned" then
     f.pTitle:SetText(t .. "  -> " .. recipientText(e))
     local lines = { info }
     if e.best then lines[2] = "Winning roll: " .. e.best end
     setLines(lines)
-    setBtn(1, "Reassign ...", function() assignMenu(e) end)
+    setBtn(1, "Reassign ...", function() showMenu(assignItems(e)) end)
     setBtn(2, "Reset", function() resetEntry(e) refresh() end)
     setBtn(3, "Delete", function() deleteEntry(e) refresh() end)
-  else  -- open
+  else
     f.pTitle:SetText(t .. "  - open")
     setLines({ info, "Call MS or OS to send a raid warning and start the roll round." })
     setBtn(1, "Call MS", function() startRoll(e, "MS") end)
     setBtn(2, "Call OS", function() startRoll(e, "OS") end)
-    setBtn(3, "Assign ...", function() assignMenu(e) end)
+    setBtn(3, "Assign ...", function() showMenu(assignItems(e)) end)
   end
+end
+
+---------------------------------------------------------------------
+-- Home page
+---------------------------------------------------------------------
+local function refreshHome()
+  local open = 0
+  for _, e in ipairs(db.entries) do
+    if e.state ~= "assigned" then open = open + 1 end
+  end
+  f.homeStatus:SetText(string.format("Tracking: %s     Items in log: %d     Open: %d",
+    db.on and "|cff40ff40ON|r" or "|cffff4040OFF|r", #db.entries, open))
+  f.homeToggle:SetText(db.on and "Pause tracking" or "Resume tracking")
 end
 
 ---------------------------------------------------------------------
@@ -751,42 +947,56 @@ end
 ---------------------------------------------------------------------
 refresh = function()
   if not f or not f:IsShown() then return end
+  local tab = state.tab
+  local isHome, isPlayer = tab == "home", tab == "player"
+
+  for k, b in pairs(f.tabs) do
+    if k == tab then b:Disable() else b:Enable() end
+  end
+  showIf(f.home, isHome)
+  showIf(f.scroll, not isHome)
+  showIf(f.panel, not isHome)
+  showIf(f.crumb, not isHome and (tab == "log" or isPlayer))
+  showIf(f.backBtn, (tab == "log" and state.day ~= nil) or (isPlayer and state.player ~= nil))
+  if isHome then
+    refreshHome()
+    f.title:SetText("LootLedger")
+    return
+  end
+
   buildList()
+  if tab == "loot" or tab == "log" then ensureSel() end
   FauxScrollFrame_Update(f.scroll, #list, ROWS, ROWH)
   local off = FauxScrollFrame_GetOffset(f.scroll)
   for i = 1, ROWS do
     local r, d = f.rows[i], list[i + off]
     if d then renderRow(r, d) else r.e, r.d = nil, nil r:Hide() end
   end
-  local crumb, atTop
-  if state.tab == "player" then
-    atTop = not state.player
-    crumb = "Players" .. (state.player and (" > " .. state.player) or "")
+
+  if tab == "loot" then
+    f.title:SetText("Loot to decide: " .. #list)
+  elseif tab == "log" then
+    f.title:SetText("Log")
+    f.crumb:SetText("Dates" .. (state.day and (" > " .. state.day) or "") .. (state.zone and (" > " .. state.zone) or ""))
   else
-    atTop = not state.day
-    crumb = "Dates" .. (state.day and (" > " .. state.day) or "") .. (state.zone and (" > " .. state.zone) or "")
+    f.title:SetText("Players")
+    f.crumb:SetText("Players" .. (state.player and (" > " .. state.player) or ""))
   end
-  f.crumb:SetText(crumb)
-  if atTop then f.backBtn:Hide() else f.backBtn:Show() end
-  f.title:SetText("LootLedger" .. (db.on and "" or " (OFF)"))
-  f.tabLog:SetAlpha(state.tab == "log" and 1 or 0.6)
-  f.tabPlayer:SetAlpha(state.tab == "player" and 1 or 0.6)
+  if not db.on then f.title:SetText(f.title:GetText() .. "  |cffff4040(tracking OFF)|r") end
   updatePanel()
 end
 
+---------------------------------------------------------------------
+-- Window
+---------------------------------------------------------------------
 local function createUI()
   menuFrame = CreateFrame("Frame", "LootLedgerMenu", UIParent, "UIDropDownMenuTemplate")
 
   f = CreateFrame("Frame", "LootLedgerFrame", UIParent)
-  f:SetWidth(540); f:SetHeight(500)
+  f:SetWidth(580); f:SetHeight(580)
   f:SetPoint("CENTER")
   f:SetFrameStrata("DIALOG")
-  f:SetBackdrop({
-    bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-    edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-    tile = true, tileSize = 32, edgeSize = 32,
-    insets = { left = 11, right = 12, top = 12, bottom = 11 },
-  })
+  f:SetBackdrop(DIALOG_BACKDROP)
   f:SetMovable(true); f:EnableMouse(true); f:RegisterForDrag("LeftButton")
   f:SetScript("OnDragStart", f.StartMoving)
   f:SetScript("OnDragStop", f.StopMovingOrSizing)
@@ -794,25 +1004,37 @@ local function createUI()
   tinsert(UISpecialFrames, "LootLedgerFrame")
 
   f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-  f.title:SetPoint("TOP", 0, -16)
+  f.title:SetPoint("TOP", 0, -18)
 
   local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
   close:SetPoint("TOPRIGHT", -6, -6)
 
-  local function mkBtn(w, text, point, rel, relPoint, x, y)
+  local function mkBtn(w, text, point, rel, relPoint, x, y, fn)
     local b = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
     b:SetWidth(w); b:SetHeight(22)
     b:SetPoint(point, rel, relPoint, x, y)
     if text then b:SetText(text) end
+    if fn then b:SetScript("OnClick", fn) end
     return b
   end
 
-  f.tabLog = mkBtn(70, "Log", "TOPLEFT", f, "TOPLEFT", 18, -42)
-  f.tabLog:SetScript("OnClick", function() nav(function() state.tab = "log" end) end)
-  f.tabPlayer = mkBtn(80, "Players", "LEFT", f.tabLog, "RIGHT", 2, 0)
-  f.tabPlayer:SetScript("OnClick", function() nav(function() state.tab = "player" end) end)
-  f.backBtn = mkBtn(60, "< Back", "LEFT", f.tabPlayer, "RIGHT", 12, 0)
-  f.backBtn:SetScript("OnClick", function()
+  -- tabs (the active one is greyed out)
+  f.tabs = {}
+  local prev
+  for _, t in ipairs({ { "home", "Home" }, { "loot", "Loot" }, { "log", "Log" }, { "player", "Players" } }) do
+    local key = t[1]
+    local b
+    if prev then
+      b = mkBtn(84, t[2], "LEFT", prev, "RIGHT", 4, 0, function() nav(function() state.tab = key end) end)
+    else
+      b = mkBtn(84, t[2], "TOPLEFT", f, "TOPLEFT", 18, -44, function() nav(function() state.tab = key end) end)
+    end
+    f.tabs[key] = b
+    prev = b
+  end
+  f.importBtn = mkBtn(80, "Import", "TOPRIGHT", f, "TOPRIGHT", -20, -44, function() showImport() end)
+
+  f.backBtn = mkBtn(60, "< Back", "TOPLEFT", f, "TOPLEFT", 18, -72, function()
     nav(function()
       if state.tab == "player" then state.player = nil
       elseif state.zone then state.zone = nil
@@ -820,12 +1042,59 @@ local function createUI()
     end)
   end)
   f.crumb = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  f.crumb:SetPoint("LEFT", f.backBtn, "RIGHT", 8, 0)
-  f.crumb:SetWidth(230); f.crumb:SetHeight(12); f.crumb:SetJustifyH("LEFT")
+  f.crumb:SetPoint("LEFT", f.backBtn, "RIGHT", 10, 0)
+  f.crumb:SetWidth(380); f.crumb:SetHeight(12); f.crumb:SetJustifyH("LEFT")
 
+  -- home page
+  local home = CreateFrame("Frame", nil, f)
+  home:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -72)
+  home:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -18, 16)
+  f.home = home
+  local hh = home:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  hh:SetPoint("TOPLEFT", 4, -8)
+  hh:SetText("|cffffd100Welcome to LootLedger|r")
+  local body = home:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+  body:SetPoint("TOPLEFT", 4, -40)
+  body:SetWidth(520); body:SetJustifyH("LEFT")
+  body:SetText(
+    "LootLedger tracks the loot in your raid and who received it.\n\n" ..
+    "|cffffd100Loot|r: every item that still needs a decision. Select an item and click |cff40ff40Call MS|r or |cffff8000Call OS|r. " ..
+    "A raid warning goes out and players /roll. The rolls appear live; |cffffd100Evaluate|r announces the winner.\n\n" ..
+    "|cffffd100Guild and core members|r win into the Loot Council. Players post their item in chat, and you assign the result.\n\n" ..
+    "|cffffd100Log|r: Dates > Raids > Items, the full history.\n\n" ..
+    "|cffffd100Players|r: one player's items, alts, class, spec and notes. Use |cffffd100Make main|r so alts show as Main (Alt).\n\n" ..
+    "|cffffd100Import|r: paste an old log into the Ruby Sanctum or Icecrown area. Import, undo and remove are all there.\n\n" ..
+    "Tracking runs only while you are loot master in a 25-man raid. Open this window with the bag button on the minimap or /ll.")
+  f.homeStatus = home:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  f.homeStatus:SetPoint("BOTTOMLEFT", 4, 98)
+  f.homeStatus:SetWidth(520); f.homeStatus:SetJustifyH("LEFT")
+  f.homeToggle = CreateFrame("Button", nil, home, "UIPanelButtonTemplate")
+  f.homeToggle:SetWidth(150); f.homeToggle:SetHeight(24)
+  f.homeToggle:SetPoint("BOTTOMLEFT", 4, 60)
+  f.homeToggle:SetScript("OnClick", function() db.on = not db.on refresh() end)
+  local hImp = CreateFrame("Button", nil, home, "UIPanelButtonTemplate")
+  hImp:SetWidth(150); hImp:SetHeight(24)
+  hImp:SetPoint("LEFT", f.homeToggle, "RIGHT", 8, 0)
+  hImp:SetText("Import / remove logs")
+  hImp:SetScript("OnClick", function() showImport() end)
+  local hErase = CreateFrame("Button", nil, home, "UIPanelButtonTemplate")
+  hErase:SetWidth(150); hErase:SetHeight(24)
+  hErase:SetPoint("LEFT", hImp, "RIGHT", 8, 0)
+  hErase:SetText("Erase whole log")
+  hErase:SetScript("OnClick", function()
+    StaticPopup_Show("LOOTLEDGER_WIPE", "Erase the whole raid log (" .. #db.entries .. " entries)? Alts and players stay. This cannot be undone.")
+  end)
+  local hLoot = CreateFrame("Button", nil, home, "UIPanelButtonTemplate")
+  hLoot:SetWidth(150); hLoot:SetHeight(24)
+  hLoot:SetPoint("LEFT", f.homeToggle, "LEFT", 0, -30)
+  hLoot:SetText("Open Loot")
+  hLoot:SetScript("OnClick", function() nav(function() state.tab = "loot" end) end)
+  home:Hide()
+
+  -- list
   f.scroll = CreateFrame("ScrollFrame", "LootLedgerScroll", f, "FauxScrollFrameTemplate")
-  f.scroll:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -72)
-  f.scroll:SetPoint("BOTTOMRIGHT", f, "TOPRIGHT", -34, -72 - ROWS * ROWH)
+  f.scroll:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -92)
+  f.scroll:SetPoint("BOTTOMRIGHT", f, "TOPRIGHT", -34, -92 - ROWS * ROWH)
   f.scroll:SetScript("OnVerticalScroll", function(self, offset)
     FauxScrollFrame_OnVerticalScroll(self, offset, ROWH, refresh)
   end)
@@ -833,13 +1102,13 @@ local function createUI()
   f.rows = {}
   for i = 1, ROWS do
     local r = CreateFrame("Button", nil, f)
-    r:SetHeight(ROWH); r:SetWidth(484)
-    r:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -72 - (i - 1) * ROWH)
+    r:SetHeight(ROWH); r:SetWidth(500)
+    r:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -92 - (i - 1) * ROWH)
     r:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     r:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
     r.sel = r:CreateTexture(nil, "BACKGROUND")
     r.sel:SetAllPoints(r)
-    r.sel:SetTexture(1, 1, 0.4, 0.18)
+    r.sel:SetTexture(1, 0.82, 0, 0.18)
     r.sel:Hide()
     r.item = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     r.item:SetPoint("LEFT", r, "LEFT", 4, 0)
@@ -866,12 +1135,11 @@ local function createUI()
 
     r.who = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     r.who:SetPoint("LEFT", r, "LEFT", 296, 0)
-    r.who:SetWidth(186); r.who:SetHeight(12); r.who:SetJustifyH("LEFT")
+    r.who:SetWidth(200); r.who:SetHeight(12); r.who:SetJustifyH("LEFT")
 
-    -- clicking the recipient jumps to that player's history
     r.whoBtn = CreateFrame("Button", nil, r)
     r.whoBtn:SetPoint("LEFT", r, "LEFT", 296, 0)
-    r.whoBtn:SetWidth(186); r.whoBtn:SetHeight(ROWH - 4)
+    r.whoBtn:SetWidth(200); r.whoBtn:SetHeight(ROWH - 4)
     r.whoBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     r.whoBtn:EnableMouse(false)
     r.whoBtn:SetScript("OnClick", function(self, button)
@@ -881,7 +1149,7 @@ local function createUI()
     end)
     r.whoBtn:SetScript("OnEnter", function(self)
       GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-      GameTooltip:SetText("Click: item history | Right-click: alt / core options")
+      GameTooltip:SetText("Click: player history | Right-click: alt / core options")
       GameTooltip:Show()
     end)
     r.whoBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -893,7 +1161,7 @@ local function createUI()
       if str then GameTooltip:SetHyperlink(str)
       else GameTooltip:SetText(self.e.name or "Imported item") GameTooltip:AddLine("Imported entry (no item link)", 0.6, 0.6, 0.6) end
       GameTooltip:AddLine(" ")
-      GameTooltip:AddLine((self.e.boss or "?") .. " - " .. self.e.zone .. " - " .. date("%Y-%m-%d %H:%M", self.e.t), 0.8, 0.8, 0.8)
+      GameTooltip:AddLine((self.e.boss or "?") .. " - " .. (self.e.zone or "?") .. " - " .. date("%Y-%m-%d %H:%M", self.e.t), 0.8, 0.8, 0.8)
       GameTooltip:AddLine("Click: select | Right-click: menu | Shift-click: link to chat", 0.6, 0.6, 0.6)
       GameTooltip:Show()
     end)
@@ -908,7 +1176,7 @@ local function createUI()
         return
       end
       if IsShiftKeyDown() then
-        if d.e.id then ChatEdit_InsertLink(d.e.link) end   -- imported entries have no real link
+        if d.e.id then ChatEdit_InsertLink(d.e.link) end
         return
       end
       if button == "RightButton" then rowMenu(d.e) return end
@@ -918,28 +1186,23 @@ local function createUI()
     f.rows[i] = r
   end
 
-  -- Detail panel
+  -- action panel
   local p = CreateFrame("Frame", nil, f)
-  p:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -72 - ROWS * ROWH - 8)
+  p:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -92 - ROWS * ROWH - 8)
   p:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -16, 16)
-  p:SetBackdrop({
-    bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
-    edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-    tile = true, tileSize = 16, edgeSize = 16,
-    insets = { left = 4, right = 4, top = 4, bottom = 4 },
-  })
-  p:SetBackdropColor(0, 0, 0, 0.5)
+  p:SetBackdrop(PANEL_BACKDROP)
+  p:SetBackdropColor(0, 0, 0, 0.6)
   f.panel = p
 
   f.pTitle = p:CreateFontString(nil, "OVERLAY", "GameFontNormal")
   f.pTitle:SetPoint("TOPLEFT", 10, -10)
-  f.pTitle:SetWidth(470); f.pTitle:SetHeight(14); f.pTitle:SetJustifyH("LEFT")
+  f.pTitle:SetWidth(520); f.pTitle:SetHeight(14); f.pTitle:SetJustifyH("LEFT")
 
   f.lines = {}
   for i = 1, 8 do
     local l = CreateFrame("Button", nil, p)
     l:SetPoint("TOPLEFT", 12, -30 - (i - 1) * 13)
-    l:SetWidth(466); l:SetHeight(13)
+    l:SetWidth(520); l:SetHeight(13)
     l:RegisterForClicks("RightButtonUp")
     l.text = l:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     l.text:SetAllPoints(l)
@@ -951,11 +1214,33 @@ local function createUI()
     f.lines[i] = l
   end
 
+  -- notes (player panel only)
+  local nb = CreateFrame("Frame", nil, p)
+  nb:SetPoint("TOPLEFT", p, "TOPLEFT", 10, -88)
+  nb:SetWidth(528); nb:SetHeight(62)
+  nb:SetBackdrop(PANEL_BACKDROP)
+  nb:SetBackdropColor(0, 0, 0, 0.6)
+  local nsf = CreateFrame("ScrollFrame", "LootLedgerNotesScroll", nb, "UIPanelScrollFrameTemplate")
+  nsf:SetPoint("TOPLEFT", 6, -6)
+  nsf:SetPoint("BOTTOMRIGHT", -26, 6)
+  local neb = CreateFrame("EditBox", nil, nsf)
+  neb:SetMultiLine(true)
+  neb:SetFontObject(ChatFontNormal)
+  neb:SetWidth(496); neb:SetHeight(200)
+  neb:SetAutoFocus(false)
+  neb:SetMaxLetters(500)
+  neb:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+  neb:SetScript("OnEditFocusLost", function() saveNotes() end)
+  nsf:SetScrollChild(neb)
+  f.notesFrame = nb
+  f.notesBox = neb
+  nb:Hide()
+
   f.btn = {}
-  for i = 1, 3 do
+  for i = 1, 6 do
     local b = CreateFrame("Button", nil, p, "UIPanelButtonTemplate")
-    b:SetWidth(140); b:SetHeight(24)
-    b:SetPoint("BOTTOMLEFT", p, "BOTTOMLEFT", 10 + (i - 1) * 146, 10)
+    b:SetWidth(170); b:SetHeight(24)
+    b:SetPoint("BOTTOMLEFT", p, "BOTTOMLEFT", 10 + ((i - 1) % 3) * 176, 10 + math.floor((i - 1) / 3) * 28)
     f.btn[i] = b
   end
   f:Hide()
@@ -967,9 +1252,65 @@ local function toggleUI()
 end
 
 ---------------------------------------------------------------------
--- Events & slash commands
+-- Minimap button (bag icon, drag to move around the minimap)
 ---------------------------------------------------------------------
----------------------------------------------------------------------
+local mini
+local function placeMini()
+  local r = math.rad(db.minimapAngle or 215)
+  mini:ClearAllPoints()
+  mini:SetPoint("CENTER", Minimap, "CENTER", math.cos(r) * 80, math.sin(r) * 80)
+end
+
+local function createMinimap()
+  mini = CreateFrame("Button", "LootLedgerMinimapButton", Minimap)
+  mini:SetWidth(32); mini:SetHeight(32)
+  mini:SetFrameStrata("MEDIUM"); mini:SetFrameLevel(8)
+  mini:SetMovable(true)
+  mini:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  mini:RegisterForDrag("LeftButton")
+  local icon = mini:CreateTexture(nil, "BACKGROUND")
+  icon:SetWidth(20); icon:SetHeight(20)
+  icon:SetPoint("CENTER", 0, 1)
+  icon:SetTexture("Interface\\Icons\\INV_Misc_Bag_08")
+  local border = mini:CreateTexture(nil, "OVERLAY")
+  border:SetWidth(54); border:SetHeight(54)
+  border:SetPoint("TOPLEFT", 0, 0)
+  border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+  mini:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+  mini:SetScript("OnClick", function(self, button)
+    if button == "RightButton" then
+      if not f then createUI() end
+      state.tab = "home"
+      f:Show()
+      refresh()
+    else
+      toggleUI()
+    end
+  end)
+  mini:SetScript("OnDragStart", function(self)
+    self:SetScript("OnUpdate", function()
+      local cx, cy = GetCursorPosition()
+      local s = Minimap:GetEffectiveScale()
+      cx, cy = cx / s, cy / s
+      local mx, my = Minimap:GetCenter()
+      db.minimapAngle = math.deg(math.atan2(cy - my, cx - mx))
+      placeMini()
+    end)
+  end)
+  mini:SetScript("OnDragStop", function(self) self:SetScript("OnUpdate", nil) end)
+  mini:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    GameTooltip:SetText("LootLedger")
+    GameTooltip:AddLine("Left-click: open / close", 0.8, 0.8, 0.8)
+    GameTooltip:AddLine("Right-click: home page", 0.8, 0.8, 0.8)
+    GameTooltip:AddLine("Drag: move button", 0.6, 0.6, 0.6)
+    GameTooltip:Show()
+  end)
+  mini:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  placeMini()
+  showIf(mini, not db.minimapHidden)
+end
+
 -- Import of old logs (plain text, e.g. copied from Discord)
 --
 --   12.11                 date (day.month[.year])
@@ -993,6 +1334,12 @@ local function trim(s)
   return s
 end
 local function cap(s) return s:sub(1, 1):upper() .. s:sub(2) end
+-- "SFS" and "Shadowfrost Shard" are the same item
+local function normName(n)
+  local u = trim(n):upper()
+  if u == "SFS" or u == "SHADOWFROST SHARD" then return "Shadowfrost Shard" end
+  return trim(n)
+end
 local function stripEmoji(s)
   s = s:gsub("[\240-\247][\128-\191]*", "")      -- 4-byte UTF-8 (emoji)
   s = s:gsub("\239\184[\128-\143]", "")          -- variation selectors
@@ -1056,11 +1403,11 @@ local function parseToken(tok)
   return t
 end
 
-local function parseText(text)
+local function parseText(text, defZone, dy, dmo, dd, seq0)
   local res = { entries = {}, strong = {}, weak = {}, votes = {}, skipped = {} }
   local cy, nowt = tonumber(date("%Y")), time()
-  local y, mo, d
-  local zone, seq = "Imported", 0
+  local y, mo, d = dy, dmo, dd
+  local zone, seq = defZone or "Imported", seq0 or 0
   for raw in (text .. "\n"):gmatch("([^\n]*)\n") do
     local line = trim(stripEmoji(raw:gsub("\r", "")))
     if line ~= "" and not line:find("%[") then
@@ -1111,7 +1458,7 @@ local function parseText(text)
               local function add(t)
                 seq = seq + 1
                 local spec = {
-                  name = it.name, hc = hc, zone = zone,
+                  name = normName(it.name), hc = hc, zone = zone,
                   day = string.format("%04d-%02d-%02d", y, mo, d),
                   t = time({ year = y, month = mo, day = d, hour = 12 }) + seq,
                 }
@@ -1147,14 +1494,20 @@ local function parseText(text)
       end
     end
   end
+  res.seq = seq
   return res
 end
 
 -- "Alt X" hints are certain; plain "Name (Other)" pairs are resolved by how
 -- often a name appears in parentheses (the more, the more likely it is the main).
 local function resolveAliases(res)
-  local map = {}
-  for alt, main in pairs(res.strong) do if alt ~= main then map[alt] = main end end
+  -- start from links that already exist (manual or earlier imports), then add certain hints
+  local map, isMain = {}, {}
+  for alt, main in pairs(db.alts) do map[alt] = main isMain[main] = true end
+  for alt, main in pairs(res.strong) do
+    if alt ~= main and not map[alt] then map[alt] = main end
+    isMain[main] = true
+  end
   local function root(n)
     local guard = 0
     while map[n] and guard < 10 do n = map[n] guard = guard + 1 end
@@ -1163,7 +1516,12 @@ local function resolveAliases(res)
   for _, p in ipairs(res.weak) do
     local ra, rb = root(p.a), root(p.b)
     if ra ~= rb then
-      if (res.votes[ra] or 0) > (res.votes[rb] or 0) then map[rb] = ra else map[ra] = rb end
+      local winner
+      if isMain[ra] and not isMain[rb] then winner = ra
+      elseif isMain[rb] and not isMain[ra] then winner = rb
+      elseif (res.votes[ra] or 0) > (res.votes[rb] or 0) then winner = ra
+      else winner = rb end            -- tie: the parenthesized name wins
+      map[winner == ra and rb or ra] = winner
     end
   end
   -- flatten chains (A -> B -> C becomes A -> C, B -> C)
@@ -1175,8 +1533,20 @@ local function resolveAliases(res)
   return flat
 end
 
-local function runImport(text)
-  local res = parseText(text)
+local function runImport(parts, y, mo, d)
+  local res = { entries = {}, strong = {}, weak = {}, votes = {}, skipped = {} }
+  local seq = 0
+  for _, part in ipairs(parts) do
+    if trim(part.text) ~= "" then
+      local r = parseText(part.text, part.zone, y, mo, d, seq)
+      seq = r.seq
+      for _, s in ipairs(r.entries) do tinsert(res.entries, s) end
+      for a, m in pairs(r.strong) do res.strong[a] = m end
+      for _, w in ipairs(r.weak) do tinsert(res.weak, w) end
+      for n, v in pairs(r.votes) do res.votes[n] = (res.votes[n] or 0) + v end
+      for _, s in ipairs(r.skipped) do tinsert(res.skipped, s) end
+    end
+  end
   if #res.entries == 0 then msg("Import: nothing recognized.") return end
   local id = time()
   if db.lastImport and id <= db.lastImport.id then id = db.lastImport.id + 1 end
@@ -1196,7 +1566,7 @@ local function runImport(text)
       dup = dup + 1
     else
       local e = {
-        link = "|cffa335ee[" .. s.name .. "]|r" .. (s.hc and " |cffff8000HC|r" or ""),
+        link = (s.name == "Shadowfrost Shard" and "|cffff8000[" or "|cffa335ee[") .. s.name .. "]|r" .. (s.hc and " |cffff8000HC|r" or ""),
         name = s.name, q = 4, boss = "Imported", zone = s.zone, day = s.day, t = s.t,
         state = "open", mode = s.mode, hc = s.hc or nil, imported = true, importId = id,
       }
@@ -1255,19 +1625,112 @@ local function undoImport()
   refresh()
 end
 
+---------------------------------------------------------------------
+-- Import / remove dialog
+---------------------------------------------------------------------
 local importFrame
-local function showImport()
+
+local function fmtDate(t) return date("%d.%m.%Y", t) end
+
+-- accepts DD.MM.YYYY, DD.MM.YY, DD.MM. (current year) and YYYY-MM-DD
+local function parseDateInput(str)
+  str = trim(str or "")
+  local y, mo, d
+  local a, b, c = str:match("^(%d%d?)%.(%d%d?)%.?(%d*)$")
+  if a then
+    d, mo = tonumber(a), tonumber(b)
+    y = (c ~= "" and tonumber(c)) or tonumber(date("%Y"))
+    if y < 100 then y = 2000 + y end
+  else
+    local y2, m2, d2 = str:match("^(%d%d%d%d)%-(%d%d?)%-(%d%d?)$")
+    if y2 then y, mo, d = tonumber(y2), tonumber(m2), tonumber(d2) end
+  end
+  if not y then return nil end
+  local t = time({ year = y, month = mo, day = d, hour = 12 })
+  if not t or tonumber(date("%d", t)) ~= d or tonumber(date("%m", t)) ~= mo then return nil end
+  return y, mo, d, t
+end
+
+local function dayKey(y, mo, d) return string.format("%04d-%02d-%02d", y, mo, d) end
+
+local function countDay(key, zone)
+  local n = 0
+  for _, e in ipairs(db.entries) do
+    if e.day == key and (not zone or e.zone == zone) then n = n + 1 end
+  end
+  return n
+end
+
+local function removeDay(key, zone)
+  local n = 0
+  for i = #db.entries, 1, -1 do
+    local e = db.entries[i]
+    if e.day == key and (not zone or e.zone == zone) then
+      tremove(db.entries, i)
+      n = n + 1
+    end
+  end
+  state.sel = nil
+  msg(string.format("Removed %d entries on %s%s. You can import them again.", n, key, zone and (" (" .. zone .. ")") or ""))
+  refresh()
+end
+
+local function wipeLog()
+  local n = #db.entries
+  db.entries = {}
+  db.lastImport = nil
+  state.sel = nil
+  state.day = nil
+  state.zone = nil
+  msg("Log erased (" .. n .. " entries). Alts and players were kept.")
+  refresh()
+end
+
+StaticPopupDialogs["LOOTLEDGER_REMOVE"] = {
+  text = "%s", button1 = ACCEPT, button2 = CANCEL,
+  OnAccept = function(self)
+    local d = self.data
+    if d then removeDay(d.day, d.zone) end
+  end,
+  timeout = 0, whileDead = 1, hideOnEscape = 1,
+}
+
+StaticPopupDialogs["LOOTLEDGER_WIPE"] = {
+  text = "%s", button1 = ACCEPT, button2 = CANCEL,
+  OnAccept = function() wipeLog() end,
+  timeout = 0, whileDead = 1, hideOnEscape = 1,
+}
+
+-- zone nil = the whole day (both raids)
+local function askRemove(zone)
+  local y, mo, d = parseDateInput(importFrame.dateBox:GetText())
+  if not y then
+    msg("Invalid date. Use DD.MM.YYYY, for example " .. fmtDate(time()) .. ".")
+    return
+  end
+  local key = dayKey(y, mo, d)
+  local n = countDay(key, zone)
+  if n == 0 then
+    msg("Nothing to remove on " .. key .. (zone and (" in " .. zone) or "") .. ".")
+    return
+  end
+  StaticPopup_Show("LOOTLEDGER_REMOVE",
+    string.format("Remove %d entries on %s%s? This cannot be undone.", n, key, zone and (" in " .. zone) or " (both raids)"),
+    nil, { day = key, zone = zone })
+end
+
+local IMPORT_SECTIONS = {
+  { zone = "The Ruby Sanctum", label = "The Ruby Sanctum  (one item per line: [Item] - Player)" },
+  { zone = "Icecrown Citadel", label = "Icecrown Citadel  (one item per line: [Item] - Player)" },
+}
+
+showImport = function()
   if not importFrame then
     local w = CreateFrame("Frame", "LootLedgerImport", UIParent)
-    w:SetWidth(520); w:SetHeight(420)
+    w:SetWidth(540); w:SetHeight(530)
     w:SetPoint("CENTER")
     w:SetFrameStrata("FULLSCREEN_DIALOG")
-    w:SetBackdrop({
-      bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-      edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-      tile = true, tileSize = 32, edgeSize = 32,
-      insets = { left = 11, right = 12, top = 12, bottom = 11 },
-    })
+    w:SetBackdrop(DIALOG_BACKDROP)
     w:SetMovable(true); w:EnableMouse(true); w:RegisterForDrag("LeftButton")
     w:SetScript("OnDragStart", w.StartMoving)
     w:SetScript("OnDragStop", w.StopMovingOrSizing)
@@ -1275,46 +1738,112 @@ local function showImport()
 
     local title = w:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     title:SetPoint("TOP", 0, -16)
-    title:SetText("LootLedger - Import")
-    local hint = w:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    hint:SetPoint("TOPLEFT", 22, -40)
-    hint:SetWidth(470); hint:SetJustifyH("LEFT")
-    hint:SetText("Paste your old log (Ctrl+V), then click Import. Format: date line, raid line (RS25hc, ICC25), then [Item] - Name.")
+    title:SetText("LootLedger - Import / Remove")
+    local close = CreateFrame("Button", nil, w, "UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT", -6, -6)
 
-    local sf = CreateFrame("ScrollFrame", "LootLedgerImportScroll", w, "UIPanelScrollFrameTemplate")
-    sf:SetPoint("TOPLEFT", 22, -66)
-    sf:SetPoint("BOTTOMRIGHT", -40, 52)
-    local eb = CreateFrame("EditBox", nil, sf)
-    eb:SetMultiLine(true)
-    eb:SetFontObject(ChatFontNormal)
-    eb:SetWidth(440); eb:SetHeight(2000)
-    eb:SetAutoFocus(false)
-    eb:SetMaxLetters(0)
-    eb:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-    if ScrollingEdit_OnCursorChanged then eb:SetScript("OnCursorChanged", ScrollingEdit_OnCursorChanged) end
-    sf:SetScrollChild(eb)
-    w.edit = eb
+    -- date row: type a date or step with < > / Today
+    local dl = w:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    dl:SetPoint("TOPLEFT", 24, -50)
+    dl:SetText("Date:")
+    local dateBox = CreateFrame("EditBox", "LootLedgerImportDate", w, "InputBoxTemplate")
+    dateBox:SetWidth(92); dateBox:SetHeight(20)
+    dateBox:SetPoint("LEFT", dl, "RIGHT", 12, 0)
+    dateBox:SetAutoFocus(false)
+    dateBox:SetMaxLetters(10)
+    dateBox:SetText(fmtDate(time()))
+    dateBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    dateBox:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    w.dateBox = dateBox
 
-    local ok = CreateFrame("Button", nil, w, "UIPanelButtonTemplate")
-    ok:SetWidth(110); ok:SetHeight(24)
-    ok:SetPoint("BOTTOMLEFT", 22, 18)
-    ok:SetText("Import")
-    ok:SetScript("OnClick", function()
-      runImport(w.edit:GetText() or "")
-      w.edit:SetText("")
+    local function step(delta)
+      local _, _, _, t = parseDateInput(dateBox:GetText())
+      dateBox:SetText(fmtDate((t or time()) + delta * 86400))
+    end
+    local function dBtn(text, width, anchor, fn)
+      local b = CreateFrame("Button", nil, w, "UIPanelButtonTemplate")
+      b:SetWidth(width); b:SetHeight(22)
+      b:SetPoint("LEFT", anchor, "RIGHT", 6, 0)
+      b:SetText(text)
+      b:SetScript("OnClick", fn)
+      return b
+    end
+    local prevB = dBtn("<", 26, dateBox, function() step(-1) end)
+    local nextB = dBtn(">", 26, prevB, function() step(1) end)
+    dBtn("Today", 56, nextB, function() dateBox:SetText(fmtDate(time())) end)
+    local dhint = w:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    dhint:SetPoint("LEFT", nextB, "RIGHT", 70, 0)
+    dhint:SetText("DD.MM.YYYY - used for import and remove")
+
+    w.boxes = {}
+    local top = -84
+    for i, sec in ipairs(IMPORT_SECTIONS) do
+      local lab = w:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+      lab:SetPoint("TOPLEFT", 24, top)
+      lab:SetText(sec.label)
+      local bg = CreateFrame("Frame", nil, w)
+      bg:SetPoint("TOPLEFT", w, "TOPLEFT", 22, top - 18)
+      bg:SetWidth(496); bg:SetHeight(140)
+      bg:SetBackdrop(PANEL_BACKDROP)
+      bg:SetBackdropColor(0, 0, 0, 0.6)
+      local sf = CreateFrame("ScrollFrame", "LootLedgerImportScroll" .. i, bg, "UIPanelScrollFrameTemplate")
+      sf:SetPoint("TOPLEFT", 8, -8)
+      sf:SetPoint("BOTTOMRIGHT", -28, 8)
+      local eb = CreateFrame("EditBox", nil, sf)
+      eb:SetMultiLine(true)
+      eb:SetFontObject(ChatFontNormal)
+      eb:SetWidth(440); eb:SetHeight(800)
+      eb:SetAutoFocus(false)
+      eb:SetMaxLetters(0)
+      eb:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+      if ScrollingEdit_OnCursorChanged then eb:SetScript("OnCursorChanged", ScrollingEdit_OnCursorChanged) end
+      sf:SetScrollChild(eb)
+      w.boxes[i] = eb
+      top = top - 170
+    end
+
+    local function mkBtn(text, width, point, rel, relPoint, x, y, fn)
+      local b = CreateFrame("Button", nil, w, "UIPanelButtonTemplate")
+      b:SetWidth(width); b:SetHeight(24)
+      b:SetPoint(point, rel, relPoint, x, y)
+      b:SetText(text)
+      b:SetScript("OnClick", fn)
+      return b
+    end
+
+    -- bottom row 1: import / undo / close
+    local ok = mkBtn("Import", 110, "BOTTOMLEFT", w, "BOTTOMLEFT", 24, 18, function()
+      local y, mo, d = parseDateInput(dateBox:GetText())
+      if not y then
+        msg("Invalid date. Use DD.MM.YYYY, for example " .. fmtDate(time()) .. ".")
+        return
+      end
+      local parts = {}
+      for i, sec in ipairs(IMPORT_SECTIONS) do
+        parts[i] = { text = w.boxes[i]:GetText() or "", zone = sec.zone }
+      end
+      runImport(parts, y, mo, d)
+      for i = 1, #IMPORT_SECTIONS do w.boxes[i]:SetText("") end
       w:Hide()
     end)
-    local cancel = CreateFrame("Button", nil, w, "UIPanelButtonTemplate")
-    cancel:SetWidth(110); cancel:SetHeight(24)
-    cancel:SetPoint("LEFT", ok, "RIGHT", 8, 0)
-    cancel:SetText("Close")
-    cancel:SetScript("OnClick", function() w:Hide() end)
+    local undo = mkBtn("Undo last import", 130, "LEFT", ok, "RIGHT", 8, 0, function() undoImport() end)
+    mkBtn("Close", 90, "LEFT", undo, "RIGHT", 8, 0, function() w:Hide() end)
+
+    -- bottom row 2: remove
+    local rs = mkBtn("Remove Ruby Sanctum", 150, "BOTTOMLEFT", w, "BOTTOMLEFT", 24, 52, function() askRemove("The Ruby Sanctum") end)
+    local ic = mkBtn("Remove Icecrown", 130, "LEFT", rs, "RIGHT", 8, 0, function() askRemove("Icecrown Citadel") end)
+    local dy = mkBtn("Remove this day", 120, "LEFT", ic, "RIGHT", 8, 0, function() askRemove(nil) end)
+    mkBtn("Erase all", 80, "LEFT", dy, "RIGHT", 8, 0, function()
+      StaticPopup_Show("LOOTLEDGER_WIPE", "Erase the whole raid log (" .. #db.entries .. " entries)? Alts and players stay. This cannot be undone.")
+    end)
     importFrame = w
   end
   importFrame:Show()
-  importFrame.edit:SetFocus()
 end
 
+---------------------------------------------------------------------
+-- Events & slash commands
+---------------------------------------------------------------------
 local function migrate()
   -- 0.1/0.2 stored raids as sessions; flatten to entries with day/zone
   db.entries = db.entries or {}
@@ -1339,9 +1868,11 @@ ev:SetScript("OnEvent", function(self, event, a1, a2)
     db = LootLedgerDB
     db.alts = db.alts or {}
     db.core = db.core or {}
+    db.players = db.players or {}
     if db.on == nil then db.on = true end
     if db.minq == nil or (db.minq < 4 and not db.minqSet) then db.minq = 4 end   -- default: epic
-    db.scope = db.scope or "25"                                                  -- "25" or "all"
+    db.scope = db.scope or "25"
+    db.minimapAngle = db.minimapAngle or 215
     migrate()
     self:RegisterEvent("LOOT_OPENED")
     self:RegisterEvent("CHAT_MSG_LOOT")
@@ -1354,8 +1885,9 @@ ev:SetScript("OnEvent", function(self, event, a1, a2)
     self:RegisterEvent("TRADE_SHOW")
     self:RegisterEvent("TRADE_ACCEPT_UPDATE")
     self:RegisterEvent("UI_INFO_MESSAGE")
+    createMinimap()
     if IsInGuild() then GuildRoster() end
-    msg("loaded. Type /ll to open the window.")
+    msg("loaded. Type /ll or click the bag on the minimap.")
   elseif event == "LOOT_OPENED" then onLootOpened()
   elseif event == "CHAT_MSG_LOOT" then onChatLoot(a1)
   elseif event == "CHAT_MSG_SYSTEM" then onSystem(a1)
@@ -1383,6 +1915,9 @@ SlashCmdList["LOOTLEDGER"] = function(input)
   local cmd, rest = (input or ""):match("^%s*(%S*)%s*(.-)%s*$")
   cmd = cmd:lower()
   if cmd == "" then toggleUI()
+  elseif cmd == "home" then
+    if not f then createUI() end
+    state.tab = "home"; f:Show(); refresh()
   elseif cmd == "on" then db.on = true msg("Tracking ON.") refresh()
   elseif cmd == "off" then db.on = false msg("Tracking OFF.") refresh()
   elseif cmd == "add" then
@@ -1390,12 +1925,15 @@ SlashCmdList["LOOTLEDGER"] = function(input)
     for l in rest:gmatch(LINK_PAT) do addEntry(l, "Manual") n = n + 1 end
     if n == 0 then msg("Usage: /ll add [shift-click an item here]")
     else
-      local e = db.entries[#db.entries]
-      state.tab = "log"; state.day = e.day; state.zone = e.zone
+      state.tab = "loot"
       msg(n .. " item(s) added.") refresh()
     end
   elseif cmd == "import" then
     if rest:lower() == "undo" then undoImport() else showImport() end
+  elseif cmd == "minimap" then
+    db.minimapHidden = not db.minimapHidden
+    showIf(mini, not db.minimapHidden)
+    msg("Minimap button " .. (db.minimapHidden and "hidden." or "shown."))
   elseif cmd == "quality" then
     local q = tonumber(rest)
     if q and q >= 0 and q <= 5 then
@@ -1416,6 +1954,6 @@ SlashCmdList["LOOTLEDGER"] = function(input)
       if not any then msg("No core members. Usage: /ll core <name> (toggles)") end
     end
   else
-    msg("/ll | add [item] | import [undo] | on | off | quality N | scope 25|all | alt <alt> <main> | core <name>")
+    msg("/ll | home | add [item] | import [undo] | on | off | minimap | quality N | scope 25|all | alt <alt> <main> | core <name>")
   end
 end
