@@ -1,4 +1,4 @@
--- LootLedger 0.6.0 - WotLK 3.3.5a
+-- LootLedger 0.7.0 - WotLK 3.3.5a
 -- Loot master tool: track loot, call MS/OS via raid warning, collect /roll,
 -- announce the winner. Guild/core members winning a roll go to Loot Council.
 
@@ -234,7 +234,10 @@ local function onLootOpened()
       if link and id and (q or 0) >= db.minq then
         local key = guid .. ":" .. id
         run[key] = (run[key] or 0) + 1
-        if run[key] > (seenCount[key] or 0) then added = addEntry(link, lastBoss) end
+        if run[key] > (seenCount[key] or 0) then
+          added = addEntry(link, lastBoss)
+          added.tradeEnd = added.t + 7200   -- 2h trade window
+        end
       end
     end
   end
@@ -314,6 +317,7 @@ local function endRoll(e)
     return
   end
   local winner, mode = names[1], roll.mode
+  e.winner = winner
   roll = nil
   e.best = best
   if eligibleKind(winner) then
@@ -663,9 +667,35 @@ local function buildList()
   list = {}
   local tab = state.tab
   if tab == "loot" then
+    local groups, order = {}, {}
     for i = #db.entries, 1, -1 do
       local e = db.entries[i]
-      if e.state ~= "assigned" then tinsert(list, { type = "item", e = e }) end
+      if e.state ~= "assigned" then
+        local zn = e.zone or "?"
+        local g = groups[zn]
+        if not g then
+          g = { zone = zn, items = {}, minEnd = math.huge }
+          groups[zn] = g
+          tinsert(order, g)
+        end
+        tinsert(g.items, e)
+        if e.tradeEnd and e.tradeEnd < g.minEnd then g.minEnd = e.tradeEnd end
+      end
+    end
+    for _, g in ipairs(order) do
+      table.sort(g.items, function(a, b)
+        local ea, eb = a.tradeEnd or math.huge, b.tradeEnd or math.huge
+        if ea ~= eb then return ea < eb end
+        return a.t < b.t
+      end)
+    end
+    table.sort(order, function(a, b)
+      if a.minEnd ~= b.minEnd then return a.minEnd < b.minEnd end
+      return a.zone < b.zone
+    end)
+    for _, g in ipairs(order) do
+      tinsert(list, { type = "header", zone = g.zone, n = #g.items })
+      for _, e in ipairs(g.items) do tinsert(list, { type = "item", e = e }) end
     end
   elseif tab == "player" then
     if not state.player then
@@ -742,7 +772,90 @@ local function ensureSel()
   end
 end
 
+---------------------------------------------------------------------
+-- Loot table helpers (Loot tab)
+---------------------------------------------------------------------
+local function fmtRemain(sec)
+  local h = math.floor(sec / 3600)
+  local m = math.floor((sec % 3600) / 60)
+  local s = math.floor(sec % 60)
+  if h > 0 then return string.format("%d:%02d:%02d", h, m, s) end
+  return string.format("%d:%02d", m, s)
+end
+
+local function lootStatus(e)
+  local timer = ""
+  if e.tradeEnd then
+    local rem = e.tradeEnd - time()
+    local col = (rem <= 0 and "|cff808080") or (rem < 600 and "|cffff4040") or (rem < 1800 and "|cffff8000") or "|cff40ff40"
+    timer = col .. (rem <= 0 and "expired" or fmtRemain(rem)) .. "|r  "
+  end
+  local txt
+  if e.state == "rolling" then
+    local rt = (roll and roll.e == e) and sortedRolls() or {}
+    local mode = e.mode or "?"
+    if #rt == 0 then
+      txt = "|cff40ff40" .. mode .. "|r waiting for rolls"
+    else
+      local top = rt[1]
+      txt = "|cff40ff40" .. mode .. "|r " .. #rt .. " rolls, " .. top.n .. " " .. top.v
+      if roll and roll.allowed then txt = txt .. " (tie)" end
+    end
+  elseif e.state == "council" then
+    txt = "|cffffd100Council|r " .. (e.winner or "?") .. " " .. (e.best or "") .. " [" .. kindText(eligibleKind(e.winner or "")) .. "]"
+  else
+    txt = "|cff999999to roll|r"
+  end
+  return timer .. txt
+end
+
+local function msAction(e)
+  if e.state == "rolling" and roll and roll.e == e then endRoll(e) return end
+  if e.state == "council" then callCouncil(e) return end
+  startRoll(e, "MS")
+end
+
+local function osAction(e)
+  if e.state == "rolling" and roll and roll.e == e then cancelRoll() refresh() return end
+  if e.state == "council" then showMenu(assignItems(e)) return end
+  startRoll(e, "OS")
+end
+
+local function lootButtonLabels(e)
+  if e.state == "rolling" and roll and roll.e == e then return "Eval", "Stop" end
+  if e.state == "council" then return "Council", "Assign" end
+  return "MS", "OS"
+end
+
+local function renderLootRow(r, d)
+  r.d = d
+  r.badge:Hide(); r.who:Hide(); r.whoBtn:Hide()
+  if d.type == "header" then
+    r.e = nil
+    r.item:SetWidth(496)
+    r.item:SetText("|cffffd100" .. d.zone .. "|r  |cff999999(" .. d.n .. " items, soonest first)|r")
+    r.status:Hide(); r.msBtn:Hide(); r.osBtn:Hide(); r.deBtn:Hide(); r.xBtn:Hide()
+    r.sel:Hide()
+    r:Show()
+    return
+  end
+  local e = d.e
+  r.e = e
+  r.item:SetWidth(176)
+  r.item:SetText(e.link .. "  " .. modeText(e))
+  r.status:SetText(lootStatus(e)); r.status:Show()
+  local ml, ol = lootButtonLabels(e)
+  r.msBtn:SetText(ml); r.msBtn:Show()
+  r.osBtn:SetText(ol); r.osBtn:Show()
+  r.deBtn:Show(); r.xBtn:Show()
+  showIf(r.sel, e == state.sel)
+  r:Show()
+end
+
 local function renderRow(r, d)
+  if state.tab == "loot" then return renderLootRow(r, d) end
+  r.status:Hide(); r.msBtn:Hide(); r.osBtn:Hide(); r.deBtn:Hide(); r.xBtn:Hide()
+  r.item:SetWidth(250); r.who:Show(); r.whoBtn:Show()
   r.d = d
   r.e = d.type == "item" and d.e or nil
   r.badge:Hide()
@@ -867,6 +980,33 @@ local function playerPanel()
   end
 end
 
+-- Loot tab detail panel: rolls or council posts for the selected item
+local function lootPanel(e)
+  f.pTitle:SetText(e.link .. "  " .. modeText(e) .. "  - " ..
+    (e.state == "open" and "to roll" or (e.state == "rolling" and "rolling" or "Loot Council")))
+  local lines = { "Boss: " .. (e.boss or "?") .. "   Raid: " .. (e.zone or "?") .. "   Looted: " .. date("%d.%m. %H:%M", e.t) }
+  if e.state == "rolling" and roll and roll.e == e then
+    local rt = sortedRolls()
+    for i = 1, math.min(#rt, 6) do
+      local r = rt[i]
+      lines[#lines + 1] = { who = r.n, text = string.format("%d. %s - %d  [%s]", i, nameColored(r.n), r.v, kindText(eligibleKind(r.n))) }
+    end
+    if #rt == 0 then lines[#lines + 1] = "Waiting for /roll ..." end
+  elseif e.state == "council" then
+    local names = {}
+    for n in pairs(e.posts or {}) do tinsert(names, n) end
+    table.sort(names)
+    for i = 1, math.min(#names, 6) do
+      lines[#lines + 1] = { who = names[i], text = nameColored(names[i]) .. ": " .. table.concat(e.posts[names[i]], " ") }
+    end
+    if #names == 0 then lines[#lines + 1] = "Nothing posted yet. Press 'Council' to ask players to post their item." end
+  end
+  setLines(lines)
+  setBtn(1, "Assign ...", function() showMenu(assignItems(e)) end)
+  setBtn(2, e.state ~= "open" and "Reset" or nil, function() resetEntry(e) refresh() end)
+  for i = 3, 6 do setBtn(i) end
+end
+
 local function updatePanel()
   if state.tab == "player" then return playerPanel() end
   showIf(f.notesFrame, false)
@@ -879,6 +1019,7 @@ local function updatePanel()
     hidePanelButtons()
     return
   end
+  if state.tab == "loot" then return lootPanel(e) end
   local t = e.link .. "  " .. modeText(e)
   local info = "Boss: " .. (e.boss or "?") .. "   Time: " .. date("%d.%m. %H:%M", e.t) .. "   Raid: " .. (e.zone or "?")
   if e.state == "rolling" then
@@ -958,7 +1099,10 @@ refresh = function()
   showIf(f.panel, not isHome)
   showIf(f.crumb, not isHome and (tab == "log" or isPlayer))
   showIf(f.backBtn, (tab == "log" and state.day ~= nil) or (isPlayer and state.player ~= nil))
+  showIf(f.importBtn, tab == "log")
+  for _, h in ipairs(f.lootHeader) do showIf(h, tab == "loot") end
   if isHome then
+    for _, r in ipairs(f.rows) do r:Hide() end
     refreshHome()
     f.title:SetText("LootLedger")
     return
@@ -1091,6 +1235,13 @@ local function createUI()
   hLoot:SetScript("OnClick", function() nav(function() state.tab = "loot" end) end)
   home:Hide()
 
+  f.lootHeader = {}
+  for _, h in ipairs({ { 20, "Item" }, { 202, "Status" }, { 374, "MS" }, { 418, "OS" }, { 462, "DE" }, { 508, "" } }) do
+    local fs = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    fs:SetPoint("TOPLEFT", f, "TOPLEFT", h[1], -76)
+    fs:SetText(h[2])
+    tinsert(f.lootHeader, fs)
+  end
   -- list
   f.scroll = CreateFrame("ScrollFrame", "LootLedgerScroll", f, "FauxScrollFrameTemplate")
   f.scroll:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -92)
@@ -1102,7 +1253,7 @@ local function createUI()
   f.rows = {}
   for i = 1, ROWS do
     local r = CreateFrame("Button", nil, f)
-    r:SetHeight(ROWH); r:SetWidth(500)
+    r:SetHeight(ROWH); r:SetWidth(520)
     r:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -92 - (i - 1) * ROWH)
     r:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     r:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
@@ -1154,6 +1305,25 @@ local function createUI()
     end)
     r.whoBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
+    r.status = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    r.status:SetPoint("LEFT", r, "LEFT", 184, 0)
+    r.status:SetWidth(168); r.status:SetHeight(12); r.status:SetJustifyH("LEFT")
+    local function colBtn(x, w, onClick)
+      local b = CreateFrame("Button", nil, r, "UIPanelButtonTemplate")
+      b:SetWidth(w); b:SetHeight(ROWH - 4)
+      b:SetPoint("LEFT", r, "LEFT", x, 0)
+      b:SetScript("OnClick", function(self)
+        local e = self:GetParent().e
+        if e then onClick(e) end
+      end)
+      return b
+    end
+    r.msBtn = colBtn(356, 40, function(e) msAction(e) end)
+    r.osBtn = colBtn(400, 40, function(e) osAction(e) end)
+    r.deBtn = colBtn(444, 40, function(e) setOutcome(e, "DE") refresh() end)
+    r.deBtn:SetText("DE")
+    r.xBtn = colBtn(490, 22, function(e) deleteEntry(e) refresh() end)
+    r.xBtn:SetText("X")
     r:SetScript("OnEnter", function(self)
       if not self.e then return end
       GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -1168,7 +1338,7 @@ local function createUI()
     r:SetScript("OnLeave", function() GameTooltip:Hide() end)
     r:SetScript("OnClick", function(self, button)
       local d = self.d
-      if not d then return end
+      if not d or d.type == "header" then return end
       if d.type == "day" then nav(function() state.day = d.day; state.zone = nil end) return end
       if d.type == "zone" then nav(function() state.zone = d.zone end) return end
       if d.type == "player" then
@@ -1243,6 +1413,14 @@ local function createUI()
     b:SetPoint("BOTTOMLEFT", p, "BOTTOMLEFT", 10 + ((i - 1) % 3) * 176, 10 + math.floor((i - 1) / 3) * 28)
     f.btn[i] = b
   end
+  local tick = 0
+  f:SetScript("OnUpdate", function(self, el)
+    tick = tick + el
+    if tick >= 1 then
+      tick = 0
+      if state.tab == "loot" then refresh() end
+    end
+  end)
   f:Hide()
 end
 
@@ -1874,6 +2052,9 @@ ev:SetScript("OnEvent", function(self, event, a1, a2)
     db.scope = db.scope or "25"
     db.minimapAngle = db.minimapAngle or 215
     migrate()
+    for _, e in ipairs(db.entries) do
+      if e.state == "rolling" then e.state = "open" end
+    end
     self:RegisterEvent("LOOT_OPENED")
     self:RegisterEvent("CHAT_MSG_LOOT")
     self:RegisterEvent("CHAT_MSG_SYSTEM")

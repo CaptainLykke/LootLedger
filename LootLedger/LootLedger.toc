@@ -2,7 +2,7 @@
 ## Title: LootLedger
 ## Notes: Loot master tool: track boss loot, call MS/OS via raid warning, collect rolls, Loot Council for guild members, loot history per player.
 ## Author: Till
-## Version: 0.6.0
+## Version: 0.7.0
 ## SavedVariables: LootLedgerDB
 
 LootLedger.lua
