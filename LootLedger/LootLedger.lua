@@ -4,7 +4,7 @@
 
 local ADDON = "LootLedger"
 local db
-local ROWS, ROWH = 9, 22
+local ROWS, ROWH = 12, 22
 -- tab: "log" | "player"; log nav: state.day > state.zone; player nav: state.player
 local state = { tab = "home" }
 local lastBoss = "Unknown"
@@ -77,13 +77,37 @@ local function raidNames()
   return t
 end
 
+local CLASS_RGB = {
+  WARRIOR = { 0.78, 0.61, 0.43 }, PALADIN = { 0.96, 0.55, 0.73 }, HUNTER = { 0.67, 0.83, 0.45 },
+  ROGUE = { 1.00, 0.96, 0.41 }, PRIEST = { 1.00, 1.00, 1.00 }, DEATHKNIGHT = { 0.77, 0.12, 0.23 },
+  SHAMAN = { 0.00, 0.44, 0.87 }, MAGE = { 0.41, 0.80, 0.94 }, WARLOCK = { 0.58, 0.51, 0.79 },
+  DRUID = { 1.00, 0.49, 0.04 },
+}
+
+-- class token (e.g. "PALADIN") from the raid or guild roster; no manual setting needed
+local function learnClass(name, token)
+  if not name or not token or not CLASS_RGB[token] then return end
+  db.classes = db.classes or {}
+  db.classes[name] = token
+end
+
+local function scanRaidClasses()
+  for i = 1, GetNumRaidMembers() do
+    local nm, _, _, _, _, fileName = GetRaidRosterInfo(i)
+    learnClass(nm, fileName)
+  end
+end
+
 local function updateGuild()
   wipe(guildSet)
   if not IsInGuild() then return end
   local total = GetNumGuildMembers(true) or 0
   for i = 1, total do
-    local n = GetGuildRosterInfo(i)
-    if n then guildSet[n] = true end
+    local n, _, _, _, _, _, _, _, _, _, classFile = GetGuildRosterInfo(i)
+    if n then
+      guildSet[n] = true
+      learnClass(n, classFile)
+    end
   end
 end
 
@@ -166,6 +190,8 @@ end
 -- guest = true: pug / non-guild player. Guest items show in the log only, not in
 -- the Players tab. nil = decide now from guild / core status.
 local function assign(e, name, guest)
+  -- remember that the item was given out through the Loot Council
+  if e.state ~= "assigned" then e.council = (e.state == "council") or nil end
   e.who = name
   e.outcome = nil
   if guest == nil then guest = (eligibleKind(name) == nil) end
@@ -189,7 +215,7 @@ end
 
 local function resetEntry(e)
   if roll and roll.e == e then roll = nil end
-  e.state = "open"; e.who = nil; e.outcome = nil; e.guest = nil; e.posts = nil
+  e.state = "open"; e.who = nil; e.outcome = nil; e.guest = nil; e.posts = nil; e.council = nil
 end
 
 local function deleteEntry(e)
@@ -325,7 +351,7 @@ local function endRoll(e)
     e.who = nil
     e.posts = {}
     state.councilActive = e
-    SendChatMessage(e.link .. " (" .. mode .. ") goes to the Loot Council.", groupChan())
+    SendChatMessage(e.link .. " (" .. mode .. ") goes to the Loot Council.", warnChan())
   else
     assign(e, winner, true)   -- not guild / core -> guest
     SendChatMessage(e.link .. " (" .. mode .. ") goes to " .. winner .. " (" .. best .. ")", groupChan())
@@ -362,7 +388,7 @@ end
 local function callCouncil(e)
   state.councilActive = e
   e.posts = e.posts or {}
-  SendChatMessage("Loot Council for " .. e.link .. ": if you need it, post your current item in chat now.", groupChan())
+  SendChatMessage("Loot Council for " .. e.link .. ": if you need it, post your current item in chat now.", warnChan())
   refresh()
 end
 
@@ -538,12 +564,6 @@ local SPECS = {
   WARLOCK = { "Affliction", "Demonology", "Destruction" },
   DRUID = { "Balance", "Feral", "Restoration" },
 }
-local CLASS_RGB = {
-  WARRIOR = { 0.78, 0.61, 0.43 }, PALADIN = { 0.96, 0.55, 0.73 }, HUNTER = { 0.67, 0.83, 0.45 },
-  ROGUE = { 1.00, 0.96, 0.41 }, PRIEST = { 1.00, 1.00, 1.00 }, DEATHKNIGHT = { 0.77, 0.12, 0.23 },
-  SHAMAN = { 0.00, 0.44, 0.87 }, MAGE = { 0.41, 0.80, 0.94 }, WARLOCK = { 0.58, 0.51, 0.79 },
-  DRUID = { 1.00, 0.49, 0.04 },
-}
 local DIALOG_BACKDROP = {
   bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
   edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
@@ -572,8 +592,11 @@ local function pinfo(main)
 end
 
 local function playerInfo(main)
-  return (db.players and db.players[main]) or {}
+  local p = db.players and db.players[main]
+  local cls = (p and p.class) or (db.classes and db.classes[main])
+  return { class = cls, spec = p and p.spec, notes = p and p.notes }
 end
+
 
 local function nameColored(name)
   return hexOf(playerInfo(mainOf(name)).class) .. name .. "|r"
@@ -651,6 +674,7 @@ local function recipientText(e)
     local s = nameColored(m)
     if m ~= e.who then s = s .. " |cffff8000(" .. e.who .. ")|r" end
     if e.guest then s = s .. " |cff808080[Pug]|r" end
+    if e.council then s = s .. " |cffffd100[Council]|r" end
     return s
   elseif e.state == "council" then return "|cffffd100Loot Council|r"
   elseif e.state == "rolling" then return "|cff40ff40rolling...|r" end
@@ -705,7 +729,7 @@ local function buildList()
         return agg[m]
       end
       for _, e in ipairs(db.entries) do
-        if e.who and not e.guest then
+        if e.who then
           local a = slot(mainOf(e.who))
           a.n = a.n + 1
           if e.mode == "MS" then a.ms = a.ms + 1 elseif e.mode == "OS" then a.os = a.os + 1 end
@@ -720,7 +744,7 @@ local function buildList()
     else
       for i = #db.entries, 1, -1 do
         local e = db.entries[i]
-        if e.who and not e.guest and mainOf(e.who) == state.player then
+        if e.who and mainOf(e.who) == state.player then
           tinsert(list, { type = "item", e = e })
         end
       end
@@ -852,8 +876,28 @@ local function renderLootRow(r, d)
   r:Show()
 end
 
+-- Players tab table: Player | Status (Core / Guild / Pug) | Class | Received (MS / OS)
+local function renderPlayerRow(r, d)
+  r.d = d; r.e = nil
+  r.badge:Hide(); r.who:Hide(); r.whoBtn:Hide()
+  r.msBtn:Hide(); r.osBtn:Hide(); r.deBtn:Hide(); r.xBtn:Hide()
+  r.sel:Hide()
+  r.item:SetWidth(170)
+  r.item:SetText(nameColored(d.name))
+  local kind = eligibleKind(d.name)
+  r.status:SetText(kind and kindText(kind) or "|cff808080Pug|r"); r.status:Show()
+  local tok = playerInfo(d.name).class
+  r.pCls:SetText(tok and CLASS_NAMES[tok] and (hexOf(tok) .. CLASS_NAMES[tok] .. "|r") or "|cff999999-|r")
+  r.pCls:Show()
+  r.pRec:SetText(d.a.n .. "  (" .. d.a.ms .. " MS / " .. d.a.os .. " OS)")
+  r.pRec:Show()
+  r:Show()
+end
+
 local function renderRow(r, d)
+  r.pCls:Hide(); r.pRec:Hide()
   if state.tab == "loot" then return renderLootRow(r, d) end
+  if state.tab == "player" and not state.player and d.type == "player" then return renderPlayerRow(r, d) end
   r.status:Hide(); r.msBtn:Hide(); r.osBtn:Hide(); r.deBtn:Hide(); r.xBtn:Hide()
   r.item:SetWidth(250); r.who:Show(); r.whoBtn:Show()
   r.d = d
@@ -902,11 +946,12 @@ local function setLines(lines)
   for i = 1, 8 do
     local l, d = f.lines[i], lines[i]
     if type(d) == "table" then
-      l.text:SetText(d.text); l.who = d.who
+      l.text:SetText(d.text); l.who = d.who; l.link = d.link; l.entry = d.e
     else
-      l.text:SetText(d or ""); l.who = nil
+      l.text:SetText(d or ""); l.who = nil; l.link = nil; l.entry = nil
     end
-    l:EnableMouse(l.who ~= nil)
+    if l.entry and l.link then l.ann:Show() else l.ann:Hide() end
+    l:EnableMouse(l.who ~= nil or l.link ~= nil)
   end
 end
 
@@ -981,6 +1026,19 @@ local function playerPanel()
 end
 
 -- Loot tab detail panel: rolls or council posts for the selected item
+-- one panel line per posted item (player name + clickable item link)
+local function postLines(e)
+  local names, lines = {}, {}
+  for n in pairs(e.posts or {}) do tinsert(names, n) end
+  table.sort(names)
+  for _, n in ipairs(names) do
+    for _, l in ipairs(e.posts[n]) do
+      tinsert(lines, { who = n, link = l, e = e, text = nameColored(n) .. ":  " .. l })
+    end
+  end
+  return lines
+end
+
 local function lootPanel(e)
   f.pTitle:SetText(e.link .. "  " .. modeText(e) .. "  - " ..
     (e.state == "open" and "to roll" or (e.state == "rolling" and "rolling" or "Loot Council")))
@@ -993,13 +1051,9 @@ local function lootPanel(e)
     end
     if #rt == 0 then lines[#lines + 1] = "Waiting for /roll ..." end
   elseif e.state == "council" then
-    local names = {}
-    for n in pairs(e.posts or {}) do tinsert(names, n) end
-    table.sort(names)
-    for i = 1, math.min(#names, 6) do
-      lines[#lines + 1] = { who = names[i], text = nameColored(names[i]) .. ": " .. table.concat(e.posts[names[i]], " ") }
-    end
-    if #names == 0 then lines[#lines + 1] = "Nothing posted yet. Press 'Council' to ask players to post their item." end
+    local posted = postLines(e)
+    for i = 1, math.min(#posted, 6) do lines[#lines + 1] = posted[i] end
+    if #posted == 0 then lines[#lines + 1] = "Nothing posted yet. Press 'Council' to ask players to post their item." end
   end
   setLines(lines)
   setBtn(1, "Assign ...", function() showMenu(assignItems(e)) end)
@@ -1041,14 +1095,10 @@ local function updatePanel()
     setBtn(3, "Assign ...", function() showMenu(assignItems(e)) end)
   elseif e.state == "council" then
     f.pTitle:SetText(t .. "  - |cffffd100Loot Council|r" .. (e.best and (" (winning roll " .. e.best .. ")") or ""))
-    local names = {}
-    for n in pairs(e.posts or {}) do tinsert(names, n) end
-    table.sort(names)
+    local posted = postLines(e)
     local lines = {}
-    for i = 1, math.min(#names, 8) do
-      lines[i] = { who = names[i], text = nameColored(names[i]) .. ": " .. table.concat(e.posts[names[i]], " ") }
-    end
-    if #names == 0 then lines[1] = "Nothing posted yet. 'Call council' asks players to post their item." end
+    for i = 1, math.min(#posted, 8) do lines[i] = posted[i] end
+    if #posted == 0 then lines[1] = "Nothing posted yet. 'Call council' asks players to post their item." end
     setLines(lines)
     setBtn(1, "Call council", function() callCouncil(e) end)
     setBtn(2, "Assign ...", function() showMenu(assignItems(e)) end)
@@ -1092,7 +1142,8 @@ refresh = function()
   local isHome, isPlayer = tab == "home", tab == "player"
 
   for k, b in pairs(f.tabs) do
-    if k == tab then b:Disable() else b:Enable() end
+    b:Enable()
+    if k == tab then b:LockHighlight() else b:UnlockHighlight() end
   end
   showIf(f.home, isHome)
   showIf(f.scroll, not isHome)
@@ -1101,6 +1152,7 @@ refresh = function()
   showIf(f.backBtn, (tab == "log" and state.day ~= nil) or (isPlayer and state.player ~= nil))
   showIf(f.importBtn, tab == "log")
   for _, h in ipairs(f.lootHeader) do showIf(h, tab == "loot") end
+  for _, h in ipairs(f.playerHeader) do showIf(h, tab == "player" and not state.player) end
   if isHome then
     for _, r in ipairs(f.rows) do r:Hide() end
     refreshHome()
@@ -1236,11 +1288,18 @@ local function createUI()
   home:Hide()
 
   f.lootHeader = {}
-  for _, h in ipairs({ { 20, "Item" }, { 202, "Status" }, { 374, "MS" }, { 418, "OS" }, { 462, "DE" }, { 508, "" } }) do
+  for _, h in ipairs({ { 20, "Item" }, { 202, "Status" } }) do
     local fs = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     fs:SetPoint("TOPLEFT", f, "TOPLEFT", h[1], -76)
     fs:SetText(h[2])
     tinsert(f.lootHeader, fs)
+  end
+  f.playerHeader = {}
+  for _, h in ipairs({ { 20, "Player" }, { 202, "Status" }, { 286, "Class" }, { 380, "Received (MS / OS)" } }) do
+    local fs = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    fs:SetPoint("TOPLEFT", f, "TOPLEFT", h[1], -76)
+    fs:SetText(h[2])
+    tinsert(f.playerHeader, fs)
   end
   -- list
   f.scroll = CreateFrame("ScrollFrame", "LootLedgerScroll", f, "FauxScrollFrameTemplate")
@@ -1308,13 +1367,22 @@ local function createUI()
     r.status = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     r.status:SetPoint("LEFT", r, "LEFT", 184, 0)
     r.status:SetWidth(168); r.status:SetHeight(12); r.status:SetJustifyH("LEFT")
+    r.pCls = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    r.pCls:SetPoint("LEFT", r, "LEFT", 268, 0)
+    r.pCls:SetWidth(90); r.pCls:SetHeight(12); r.pCls:SetJustifyH("LEFT"); r.pCls:Hide()
+    r.pRec = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    r.pRec:SetPoint("LEFT", r, "LEFT", 362, 0)
+    r.pRec:SetWidth(160); r.pRec:SetHeight(12); r.pRec:SetJustifyH("LEFT"); r.pRec:Hide()
     local function colBtn(x, w, onClick)
       local b = CreateFrame("Button", nil, r, "UIPanelButtonTemplate")
       b:SetWidth(w); b:SetHeight(ROWH - 4)
       b:SetPoint("LEFT", r, "LEFT", x, 0)
       b:SetScript("OnClick", function(self)
         local e = self:GetParent().e
-        if e then onClick(e) end
+        if e then
+          state.sel = e          -- the panel shows the item whose button was pressed
+          onClick(e)
+        end
       end)
       return b
     end
@@ -1375,12 +1443,38 @@ local function createUI()
     l:SetWidth(520); l:SetHeight(13)
     l:RegisterForClicks("RightButtonUp")
     l.text = l:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    l.text:SetAllPoints(l)
+    l.text:SetPoint("LEFT", l, "LEFT", 0, 0)
+    l.text:SetWidth(430); l.text:SetHeight(13)
     l.text:SetJustifyH("LEFT")
     l:EnableMouse(false)
+    -- announce button: "<item> goes to <player>" in raid chat
+    local ann = CreateFrame("Button", nil, l, "UIPanelButtonTemplate")
+    ann:SetWidth(84); ann:SetHeight(14)
+    ann:SetPoint("RIGHT", l, "RIGHT", 0, 0)
+    ann:SetText("Announce")
+    ann:SetScript("OnClick", function(self)
+      local ln = self:GetParent()
+      if not (ln.entry and ln.who and ln.link) then return end
+      local e = ln.entry
+      SendChatMessage(e.link .. " (" .. (e.mode or "MS") .. ") goes to " .. ln.who, groupChan())
+      assign(e, ln.who)              -- guest flag follows the roster (guild/core vs. pug)
+      state.sel = nil
+      refresh()
+    end)
+    ann:Hide()
+    l.ann = ann
     l:SetScript("OnClick", function(self, button)
       if self.who and button == "RightButton" then playerMenu(self.who) end
     end)
+    l:SetScript("OnEnter", function(self)
+      if not self.link then return end
+      local str = self.link:match("|H(item:[^|]+)|h")
+      if not str then return end
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:SetHyperlink(str)
+      GameTooltip:Show()
+    end)
+    l:SetScript("OnLeave", function() GameTooltip:Hide() end)
     f.lines[i] = l
   end
 
@@ -2063,6 +2157,7 @@ ev:SetScript("OnEvent", function(self, event, a1, a2)
     self:RegisterEvent("CHAT_MSG_PARTY")
     self:RegisterEvent("CHAT_MSG_GUILD")
     self:RegisterEvent("GUILD_ROSTER_UPDATE")
+    self:RegisterEvent("RAID_ROSTER_UPDATE")
     self:RegisterEvent("TRADE_SHOW")
     self:RegisterEvent("TRADE_ACCEPT_UPDATE")
     self:RegisterEvent("UI_INFO_MESSAGE")
@@ -2075,6 +2170,7 @@ ev:SetScript("OnEvent", function(self, event, a1, a2)
   elseif event == "CHAT_MSG_RAID" or event == "CHAT_MSG_RAID_LEADER"
       or event == "CHAT_MSG_PARTY" or event == "CHAT_MSG_GUILD" then onChatPost(a1, a2)
   elseif event == "GUILD_ROSTER_UPDATE" then updateGuild()
+  elseif event == "RAID_ROSTER_UPDATE" then scanRaidClasses()
   elseif event == "TRADE_SHOW" then
     trade.target = UnitName("NPC"); trade.items = nil
   elseif event == "TRADE_ACCEPT_UPDATE" then
