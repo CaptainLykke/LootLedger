@@ -5,6 +5,7 @@
 local ADDON = "LootLedger"
 local db
 local ROWS, ROWH = 12, 22
+local ROLL_SECONDS = 30      -- rolls after this many seconds of a round are ignored
 -- tab: "log" | "player"; log nav: state.day > state.zone; player nav: state.player
 local state = { tab = "home" }
 local lastBoss = "Unknown"
@@ -190,8 +191,11 @@ end
 -- guest = true: pug / non-guild player. Guest items show in the log only, not in
 -- the Players tab. nil = decide now from guild / core status.
 local function assign(e, name, guest)
-  -- remember that the item was given out through the Loot Council
+  -- remember that the item was given out through the Loot Council, and say so in raid chat
   if e.state ~= "assigned" then e.council = (e.state == "council") or nil end
+  if e.state == "council" and name then
+    SendChatMessage(e.link .. " (" .. (e.mode or "MS") .. ") goes to " .. name, groupChan())
+  end
   e.who = name
   e.outcome = nil
   if guest == nil then guest = (eligibleKind(name) == nil) end
@@ -303,9 +307,13 @@ local function cancelRoll()
 end
 
 local function startRoll(e, mode)
-  if roll and roll.e ~= e then cancelRoll() end
+  -- only one round at a time: finish or stop the running item first
+  if roll and roll.e ~= e then
+    msg("Finish the running round first (" .. roll.e.link .. ").")
+    return
+  end
   if IsInGuild() then GuildRoster() end
-  roll = { e = e, mode = mode, rolls = {} }
+  roll = { e = e, mode = mode, rolls = {}, started = time() }
   e.mode = mode
   e.state = "rolling"
   e.who = nil
@@ -336,6 +344,7 @@ local function endRoll(e)
   for _, r in ipairs(t) do if r.v == best then tinsert(names, r.n) end end
   if #names > 1 then
     roll.allowed = {}
+    roll.started = time()          -- the tie-break round gets its own time window
     for _, n in ipairs(names) do roll.allowed[n] = true end
     roll.rolls = {}
     SendChatMessage("Tie (" .. best .. ") for " .. e.link .. ": " .. table.concat(names, ", ") .. " - please /roll again", groupChan())
@@ -359,10 +368,15 @@ local function endRoll(e)
   refresh()
 end
 
+local function rollOpen()
+  return roll ~= nil and roll.started ~= nil and (time() - roll.started) <= ROLL_SECONDS
+end
+
 local function onSystem(text)
   if not roll then return end
   local who, r, mn, mx = text:match(PAT_ROLL)
   if not who or mn ~= "1" or mx ~= "100" then return end
+  if not rollOpen() then return end            -- too late: not counted
   if roll.rolls[who] then return end
   if roll.allowed and not roll.allowed[who] then return end
   roll.rolls[who] = tonumber(r)
@@ -372,16 +386,38 @@ end
 ---------------------------------------------------------------------
 -- Loot Council: items players post in chat
 ---------------------------------------------------------------------
+-- A post goes to the council item with the same item ID; links that match no
+-- council item go to the most recently called council item.
 local function onChatPost(text, sender)
-  local e = state.councilActive
-  if not e or e.state ~= "council" or not sender then return end
+  if not sender then return end
   local links = {}
   for l in text:gmatch(LINK_PAT) do
-    if #links < 3 then tinsert(links, l) end
+    if #links < 6 then tinsert(links, l) end
   end
   if #links == 0 then return end
-  e.posts = e.posts or {}
-  e.posts[sender] = links
+  local byEntry, orphan = {}, {}
+  for _, l in ipairs(links) do
+    local id = l:match("item:(%d+)")
+    local target
+    for _, e in ipairs(db.entries) do
+      if e.state == "council" and e.link:match("item:(%d+)") == id then target = e break end
+    end
+    if target then
+      byEntry[target] = byEntry[target] or {}
+      tinsert(byEntry[target], l)
+    else
+      tinsert(orphan, l)
+    end
+  end
+  local active = state.councilActive
+  if #orphan > 0 and active and active.state == "council" then
+    byEntry[active] = byEntry[active] or {}
+    for _, l in ipairs(orphan) do tinsert(byEntry[active], l) end
+  end
+  for e, ls in pairs(byEntry) do
+    e.posts = e.posts or {}
+    e.posts[sender] = ls
+  end
   refresh()
 end
 
@@ -429,12 +465,30 @@ local function nav(fn)
 end
 
 local function openPlayer(main)
-  nav(function() state.tab = "player"; state.player = main end)
+  nav(function() state.tab = "player"; state.player = main; state.alt = nil end)
+end
+
+local function openAlt(main, alt)
+  nav(function() state.tab = "player"; state.player = main; state.alt = alt end)
 end
 
 ---------------------------------------------------------------------
 -- Menus
 ---------------------------------------------------------------------
+-- every name the addon knows: raid, guild, core, players, alts and past recipients
+local function knownNames()
+  local seen, t = {}, {}
+  local function add(n) if n and n ~= "" and not seen[n] then seen[n] = true tinsert(t, n) end end
+  for _, n in ipairs(raidNames()) do add(n) end
+  for n in pairs(guildSet) do add(n) end
+  for n in pairs(db.core) do add(n) end
+  for n in pairs(db.players or {}) do add(n) end
+  for a, m in pairs(db.alts) do add(a) add(m) end
+  for _, e in ipairs(db.entries) do if e.who then add(e.who) end end
+  table.sort(t)
+  return t
+end
+
 local function nameMenu(names, onPick)
   local out, size = {}, 15
   local function item(nm)
@@ -463,7 +517,7 @@ local function assignItems(e)
   for _, o in ipairs({ { "DE", "Disenchanted" }, { "Vendor", "Sold (vendor)" }, { "BoE", "BoE / kept" } }) do
     tinsert(m, { text = o[2], notCheckable = true, func = function() setOutcome(e, o[1]) refresh() end })
   end
-  for _, x in ipairs(nameMenu(raidNames(), function(n) assign(e, n) refresh() end)) do tinsert(m, x) end
+  for _, x in ipairs(nameMenu(knownNames(), function(n) assign(e, n) refresh() end)) do tinsert(m, x) end
   return m
 end
 
@@ -473,10 +527,25 @@ local function assignMenu(e)
   showMenu(m)
 end
 
+-- left click on a player: all logs of the main, or the log of one of its alts
+local function playerViewMenu(name)
+  local main = mainOf(name)
+  local m = {
+    { text = main, isTitle = true, notCheckable = true },
+    { text = "All logs of " .. main, notCheckable = true, func = function() openPlayer(main) CloseDropDownMenus() end },
+  }
+  for _, a in ipairs(altsOf(main)) do
+    tinsert(m, { text = "Logs of " .. a .. " (alt)", notCheckable = true,
+      func = function() openAlt(main, a) CloseDropDownMenus() end })
+  end
+  tinsert(m, { text = "Cancel", notCheckable = true, func = function() CloseDropDownMenus() end })
+  return m
+end
+
 local function playerMenu(name)
   local main = mainOf(name)
   local others = {}
-  for _, n in ipairs(raidNames()) do if n ~= name then tinsert(others, n) end end
+  for _, n in ipairs(knownNames()) do if n ~= name then tinsert(others, n) end end
   local m = {
     { text = name .. (main ~= name and (" (alt of " .. main .. ")") or ""), isTitle = true, notCheckable = true },
     { text = "Is alt of ...", hasArrow = true, notCheckable = true,
@@ -744,7 +813,7 @@ local function buildList()
     else
       for i = #db.entries, 1, -1 do
         local e = db.entries[i]
-        if e.who and mainOf(e.who) == state.player then
+        if e.who and mainOf(e.who) == state.player and (not state.alt or e.who == state.alt) then
           tinsert(list, { type = "item", e = e })
         end
       end
@@ -818,12 +887,15 @@ local function lootStatus(e)
   if e.state == "rolling" then
     local rt = (roll and roll.e == e) and sortedRolls() or {}
     local mode = e.mode or "?"
+    local left = (roll and roll.e == e and roll.started) and (ROLL_SECONDS - (time() - roll.started)) or 0
+    local window = left > 0 and ("|cff40ff40" .. math.ceil(left) .. "s|r") or "|cffff4040closed|r"
     if #rt == 0 then
-      txt = "|cff40ff40" .. mode .. "|r waiting for rolls"
+      txt = "|cff40ff40" .. mode .. "|r waiting for rolls (" .. window .. ")"
     else
       local top = rt[1]
       txt = "|cff40ff40" .. mode .. "|r " .. #rt .. " rolls, " .. top.n .. " " .. top.v
       if roll and roll.allowed then txt = txt .. " (tie)" end
+      txt = txt .. " (" .. window .. ")"
     end
   elseif e.state == "council" then
     txt = "|cffffd100Council|r " .. (e.winner or "?") .. " " .. (e.best or "") .. " [" .. kindText(eligibleKind(e.winner or "")) .. "]"
@@ -872,6 +944,12 @@ local function renderLootRow(r, d)
   r.msBtn:SetText(ml); r.msBtn:Show()
   r.osBtn:SetText(ol); r.osBtn:Show()
   r.deBtn:Show(); r.xBtn:Show()
+  -- while a round runs, the buttons of all other items are greyed out
+  -- (items waiting in the Loot Council stay usable, so several can be called one after another)
+  local busy = roll ~= nil and roll.e ~= e and e.state ~= "council"
+  for _, b in ipairs({ r.msBtn, r.osBtn, r.deBtn }) do
+    if busy then b:Disable() else b:Enable() end
+  end
   showIf(r.sel, e == state.sel)
   r:Show()
 end
@@ -946,9 +1024,9 @@ local function setLines(lines)
   for i = 1, 8 do
     local l, d = f.lines[i], lines[i]
     if type(d) == "table" then
-      l.text:SetText(d.text); l.who = d.who; l.link = d.link; l.entry = d.e
+      l.text:SetText(d.text); l.who = d.who; l.link = d.link; l.links = d.links; l.entry = d.e
     else
-      l.text:SetText(d or ""); l.who = nil; l.link = nil; l.entry = nil
+      l.text:SetText(d or ""); l.who = nil; l.link = nil; l.links = nil; l.entry = nil
     end
     if l.entry and l.link then l.ann:Show() else l.ann:Hide() end
     l:EnableMouse(l.who ~= nil or l.link ~= nil)
@@ -1026,15 +1104,17 @@ local function playerPanel()
 end
 
 -- Loot tab detail panel: rolls or council posts for the selected item
--- one panel line per posted item (player name + clickable item link)
+-- one panel line per player; all items the player posted sit side by side
 local function postLines(e)
   local names, lines = {}, {}
   for n in pairs(e.posts or {}) do tinsert(names, n) end
   table.sort(names)
   for _, n in ipairs(names) do
-    for _, l in ipairs(e.posts[n]) do
-      tinsert(lines, { who = n, link = l, e = e, text = nameColored(n) .. ":  " .. l })
-    end
+    local links = e.posts[n]
+    tinsert(lines, {
+      who = n, link = links[1], links = links, e = e,
+      text = nameColored(n) .. ":  " .. table.concat(links, "  "),
+    })
   end
   return lines
 end
@@ -1148,7 +1228,7 @@ refresh = function()
   showIf(f.home, isHome)
   showIf(f.scroll, not isHome)
   showIf(f.panel, not isHome)
-  showIf(f.crumb, not isHome and (tab == "log" or isPlayer))
+  showIf(f.crumb, not isHome and (tab == "log" or (isPlayer and state.player ~= nil)))
   showIf(f.backBtn, (tab == "log" and state.day ~= nil) or (isPlayer and state.player ~= nil))
   showIf(f.importBtn, tab == "log")
   for _, h in ipairs(f.lootHeader) do showIf(h, tab == "loot") end
@@ -1176,7 +1256,7 @@ refresh = function()
     f.crumb:SetText("Dates" .. (state.day and (" > " .. state.day) or "") .. (state.zone and (" > " .. state.zone) or ""))
   else
     f.title:SetText("Players")
-    f.crumb:SetText("Players" .. (state.player and (" > " .. state.player) or ""))
+    f.crumb:SetText("Players > " .. (state.player or "") .. (state.alt and (" > " .. state.alt) or ""))
   end
   if not db.on then f.title:SetText(f.title:GetText() .. "  |cffff4040(tracking OFF)|r") end
   updatePanel()
@@ -1232,7 +1312,8 @@ local function createUI()
 
   f.backBtn = mkBtn(60, "< Back", "TOPLEFT", f, "TOPLEFT", 18, -72, function()
     nav(function()
-      if state.tab == "player" then state.player = nil
+      if state.tab == "player" then
+        if state.alt then state.alt = nil else state.player = nil end
       elseif state.zone then state.zone = nil
       else state.day = nil end
     end)
@@ -1410,7 +1491,7 @@ local function createUI()
       if d.type == "day" then nav(function() state.day = d.day; state.zone = nil end) return end
       if d.type == "zone" then nav(function() state.zone = d.zone end) return end
       if d.type == "player" then
-        if button == "RightButton" then playerMenu(d.name) else openPlayer(d.name) end
+        if button == "RightButton" then playerMenu(d.name) else showMenu(playerViewMenu(d.name)) end
         return
       end
       if IsShiftKeyDown() then
@@ -1456,8 +1537,7 @@ local function createUI()
       local ln = self:GetParent()
       if not (ln.entry and ln.who and ln.link) then return end
       local e = ln.entry
-      SendChatMessage(e.link .. " (" .. (e.mode or "MS") .. ") goes to " .. ln.who, groupChan())
-      assign(e, ln.who)              -- guest flag follows the roster (guild/core vs. pug)
+      assign(e, ln.who)              -- announces in raid chat; guest flag follows the roster
       state.sel = nil
       refresh()
     end)
@@ -1472,6 +1552,10 @@ local function createUI()
       if not str then return end
       GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
       GameTooltip:SetHyperlink(str)
+      -- further items of this player are listed below the first one
+      for i = 2, #(self.links or {}) do
+        GameTooltip:AddLine(self.links[i]:match("|h%[(.-)%]|h") or self.links[i], 1, 1, 1)
+      end
       GameTooltip:Show()
     end)
     l:SetScript("OnLeave", function() GameTooltip:Hide() end)
