@@ -1,0 +1,8 @@
+## Interface: 30300
+## Title: LootLedger
+## Notes: Loot master tool: track boss loot, call MS/OS via raid warning, collect rolls, Loot Council for guild members, loot history per player.
+## Author: Till
+## Version: 1.1.0
+## SavedVariables: LootLedgerDB
+
+LootLedger.lua
