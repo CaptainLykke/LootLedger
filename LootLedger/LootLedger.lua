@@ -1,4 +1,4 @@
--- LootLedger 0.7.0 - WotLK 3.3.5a
+-- LootLedger 1.1.0 - WotLK 3.3.5a
 -- Loot master tool: track loot, call MS/OS via raid warning, collect /roll,
 -- announce the winner. Guild/core members winning a roll go to Loot Council.
 
@@ -8,6 +8,7 @@ local ROWS, ROWH = 12, 22
 local ROLL_SECONDS = 30      -- rolls after this many seconds of a round are ignored
 -- tab: "log" | "player"; log nav: state.day > state.zone; player nav: state.player
 local state = { tab = "home" }
+local G = {}                -- guild mode functions (defined below)
 local lastBoss = "Unknown"
 local seenCount = {}            -- runtime only: items already captured per corpse
 local roll                      -- active round {e=, mode=, rolls={}, allowed=}
@@ -157,12 +158,14 @@ local function setAlt(alt, main)
   for a, m in pairs(db.alts) do if m == alt then db.alts[a] = main end end
   if db.core[alt] then db.core[main] = true; db.core[alt] = nil end
   msg(alt .. " is now counted as an alt of " .. main .. ".")
+  G.sync()
 end
 
 local function toggleCore(name)
   local main = mainOf(name)
   db.core[main] = (not db.core[main]) or nil
   msg(main .. (db.core[main] and " is now a core member (Loot Council eligible)." or " is no longer a core member."))
+  G.sync()
 end
 
 local function altsOf(main)
@@ -480,13 +483,33 @@ local function knownNames()
   local seen, t = {}, {}
   local function add(n) if n and n ~= "" and not seen[n] then seen[n] = true tinsert(t, n) end end
   for _, n in ipairs(raidNames()) do add(n) end
-  for n in pairs(guildSet) do add(n) end
   for n in pairs(db.core) do add(n) end
   for n in pairs(db.players or {}) do add(n) end
   for a, m in pairs(db.alts) do add(a) add(m) end
   for _, e in ipairs(db.entries) do if e.who then add(e.who) end end
   table.sort(t)
   return t
+end
+
+-- typed name entry (used instead of long menus)
+local namePick
+StaticPopupDialogs["LOOTLEDGER_NAME"] = {
+  text = "%s", button1 = ACCEPT, button2 = CANCEL,
+  hasEditBox = 1, maxLetters = 40,
+  OnAccept = function(self)
+    local n = (self.editBox:GetText() or ""):match("^%s*(.-)%s*$")
+    if n ~= "" and namePick then namePick(n) end
+  end,
+  EditBoxOnEnterPressed = function(self)
+    local n = (self:GetText() or ""):match("^%s*(.-)%s*$")
+    if n ~= "" and namePick then namePick(n) end
+    self:GetParent():Hide()
+  end,
+  timeout = 0, whileDead = 1, hideOnEscape = 1,
+}
+local function askName(title, onPick)
+  namePick = onPick
+  StaticPopup_Show("LOOTLEDGER_NAME", title)
 end
 
 local function nameMenu(names, onPick)
@@ -518,6 +541,8 @@ local function assignItems(e)
     tinsert(m, { text = o[2], notCheckable = true, func = function() setOutcome(e, o[1]) refresh() end })
   end
   for _, x in ipairs(nameMenu(knownNames(), function(n) assign(e, n) refresh() end)) do tinsert(m, x) end
+  tinsert(m, { text = "Other name ...", notCheckable = true,
+    func = function() CloseDropDownMenus() askName("Name of the player:", function(n) assign(e, n) refresh() end) end })
   return m
 end
 
@@ -549,7 +574,12 @@ local function playerMenu(name)
   local m = {
     { text = name .. (main ~= name and (" (alt of " .. main .. ")") or ""), isTitle = true, notCheckable = true },
     { text = "Is alt of ...", hasArrow = true, notCheckable = true,
-      menuList = nameMenu(others, function(n) setAlt(name, n) refresh() end) },
+      menuList = (function()
+        local sub = nameMenu(others, function(n) setAlt(name, n) refresh() end)
+        tinsert(sub, { text = "Other name ...", notCheckable = true,
+          func = function() CloseDropDownMenus() askName("Main character of " .. name .. ":", function(n) setAlt(name, n) refresh() end) end })
+        return sub
+      end)() },
   }
   if main ~= name then
     tinsert(m, { text = "Remove alt link", notCheckable = true, func = function() db.alts[name] = nil refresh() end })
@@ -790,6 +820,19 @@ local function buildList()
       tinsert(list, { type = "header", zone = g.zone, n = #g.items })
       for _, e in ipairs(g.items) do tinsert(list, { type = "item", e = e }) end
     end
+  elseif tab == "guild" then
+    if db.guild then
+      local names = {}
+      for m in pairs(db.guild.council) do tinsert(names, m) end
+      table.sort(names)
+      if isOwner() then
+        local waiting = {}
+        for n in pairs(db.guild.joined or {}) do tinsert(waiting, n) end
+        table.sort(waiting)
+        for _, n in ipairs(waiting) do tinsert(list, { type = "joined", name = n }) end
+      end
+      for _, m in ipairs(names) do tinsert(list, { type = "council", name = m }) end
+    end
   elseif tab == "player" then
     if not state.player then
       local agg = {}
@@ -897,6 +940,8 @@ local function lootStatus(e)
       if roll and roll.allowed then txt = txt .. " (tie)" end
       txt = txt .. " (" .. window .. ")"
     end
+  elseif e.state == "council" and db.guild and e.round then
+    txt = "|cffffd100Council vote|r " .. (G.roundText(e) or "")
   elseif e.state == "council" then
     txt = "|cffffd100Council|r " .. (e.winner or "?") .. " " .. (e.best or "") .. " [" .. kindText(eligibleKind(e.winner or "")) .. "]"
   else
@@ -988,6 +1033,12 @@ local function renderRow(r, d)
   elseif d.type == "zone" then
     r.item:SetText("|cffffd100" .. d.zone .. "|r")
     r.who:SetText(countText(d.n, d.open))
+  elseif d.type == "joined" then
+    r.item:SetText(nameColored(d.name))
+    r.who:SetText("|cff40ff40joined - click to add to Loot Council|r")
+  elseif d.type == "council" then
+    r.item:SetText(nameColored(d.name) .. (d.name == db.guild.owner and "  |cffffd100[Owner]|r" or ""))
+    r.who:SetText("Loot Council")
   elseif d.type == "player" then
     local main = d.name
     r.item:SetText(nameColored(main) .. (db.core[main] and "  |cff40c0ff[Core]|r" or ""))
@@ -1120,6 +1171,7 @@ local function postLines(e)
 end
 
 local function lootPanel(e)
+  if db.guild and mainOf(me()) == db.guild.owner and e.state == "council" then return G.councilPanel(e) end
   f.pTitle:SetText(e.link .. "  " .. modeText(e) .. "  - " ..
     (e.state == "open" and "to roll" or (e.state == "rolling" and "rolling" or "Loot Council")))
   local lines = { "Boss: " .. (e.boss or "?") .. "   Raid: " .. (e.zone or "?") .. "   Looted: " .. date("%d.%m. %H:%M", e.t) }
@@ -1142,6 +1194,7 @@ local function lootPanel(e)
 end
 
 local function updatePanel()
+  if state.tab == "guild" then return G.panel() end
   if state.tab == "player" then return playerPanel() end
   showIf(f.notesFrame, false)
   local e = state.sel
@@ -1221,10 +1274,13 @@ refresh = function()
   local tab = state.tab
   local isHome, isPlayer = tab == "home", tab == "player"
 
+  local activeTab = (tab == "player") and "log" or tab
   for k, b in pairs(f.tabs) do
     b:Enable()
-    if k == tab then b:LockHighlight() else b:UnlockHighlight() end
+    if k == activeTab then b:LockHighlight() else b:UnlockHighlight() end
   end
+  showIf(f.byPlayerBtn, tab == "log" or tab == "player")
+  f.byPlayerBtn:SetText(tab == "player" and "By date" or "By player")
   showIf(f.home, isHome)
   showIf(f.scroll, not isHome)
   showIf(f.panel, not isHome)
@@ -1254,9 +1310,11 @@ refresh = function()
   elseif tab == "log" then
     f.title:SetText("Log")
     f.crumb:SetText("Dates" .. (state.day and (" > " .. state.day) or "") .. (state.zone and (" > " .. state.zone) or ""))
+  elseif tab == "guild" then
+    f.title:SetText("Guild")
   else
-    f.title:SetText("Players")
-    f.crumb:SetText("Players > " .. (state.player or "") .. (state.alt and (" > " .. state.alt) or ""))
+    f.title:SetText("Log - by player")
+    f.crumb:SetText("Log > By player > " .. (state.player or "") .. (state.alt and (" > " .. state.alt) or ""))
   end
   if not db.on then f.title:SetText(f.title:GetText() .. "  |cffff4040(tracking OFF)|r") end
   updatePanel()
@@ -1297,7 +1355,7 @@ local function createUI()
   -- tabs (the active one is greyed out)
   f.tabs = {}
   local prev
-  for _, t in ipairs({ { "home", "Home" }, { "loot", "Loot" }, { "log", "Log" }, { "player", "Players" } }) do
+  for _, t in ipairs({ { "home", "Home" }, { "loot", "Loot" }, { "log", "Log" }, { "guild", "Guild" } }) do
     local key = t[1]
     local b
     if prev then
@@ -1309,6 +1367,12 @@ local function createUI()
     prev = b
   end
   f.importBtn = mkBtn(80, "Import", "TOPRIGHT", f, "TOPRIGHT", -20, -44, function() showImport() end)
+  f.byPlayerBtn = mkBtn(96, "By player", "TOPRIGHT", f, "TOPRIGHT", -20, -72, function()
+    nav(function()
+      state.tab = (state.tab == "player") and "log" or "player"
+      state.day, state.zone, state.player, state.alt = nil, nil, nil, nil
+    end)
+  end)
 
   f.backBtn = mkBtn(60, "< Back", "TOPLEFT", f, "TOPLEFT", 18, -72, function()
     nav(function()
@@ -1490,6 +1554,20 @@ local function createUI()
       if not d or d.type == "header" then return end
       if d.type == "day" then nav(function() state.day = d.day; state.zone = nil end) return end
       if d.type == "zone" then nav(function() state.zone = d.zone end) return end
+      if d.type == "joined" then
+        if G.isOwner() then G.setCouncil(d.name, true) end
+        return
+      end
+      if d.type == "council" then
+        if G.isOwner() and d.name ~= db.guild.owner then
+          showMenu({
+            { text = d.name, isTitle = true, notCheckable = true },
+            { text = "Remove from Loot Council", notCheckable = true, func = function() G.setCouncil(d.name, false) CloseDropDownMenus() end },
+            { text = "Cancel", notCheckable = true, func = function() CloseDropDownMenus() end },
+          })
+        end
+        return
+      end
       if d.type == "player" then
         if button == "RightButton" then playerMenu(d.name) else showMenu(playerViewMenu(d.name)) end
         return
@@ -2198,6 +2276,466 @@ showImport = function()
 end
 
 ---------------------------------------------------------------------
+-- Guild mode (1.1): Loot Council votes over addon messages
+-- The guild owner runs the votes. Council members see a small vote
+-- window and send one vote each. Votes are counted per main character.
+---------------------------------------------------------------------
+local PREFIX = "LootLedger"
+local SEND_MAX = 250
+local QUALITY_HEX = { [2] = "ff1eff00", [3] = "ff0070dd", [4] = "ffa335ee", [5] = "ffff8000" }
+local sendQueue, sendClock = {}, 0
+local guildRound = nil      -- the vote round this client sees
+local voteFrame
+
+local function stripRealm(n) return n and (n:gsub("%-.*$", "")) end
+
+local function splitBy(s, sep)
+  local t = {}
+  for part in (s .. sep):gmatch("(.-)" .. sep) do tinsert(t, part) end
+  return t
+end
+
+local function contains(list, v)
+  for _, x in ipairs(list) do if x == v then return true end end
+  return false
+end
+
+local function isOwner() return db.guild ~= nil and mainOf(me()) == db.guild.owner end
+G.isOwner = isOwner
+local function isCouncil(name) return db.guild ~= nil and db.guild.council[mainOf(name)] == true end
+
+local function councilSize()
+  local n = 0
+  for _ in pairs(db.guild.council) do n = n + 1 end
+  return n
+end
+
+-- raid or party if we are in one, otherwise the guild channel
+local function groupChannel()
+  if GetNumRaidMembers() > 0 then return "RAID" end
+  if GetNumPartyMembers() > 0 then return "PARTY" end
+  if IsInGuild() then return "GUILD" end
+  return nil
+end
+
+local function enqueue(text, channel, target)
+  if #text > SEND_MAX then msg("Internal: addon message too long, not sent.") return end
+  tinsert(sendQueue, { text, channel, target })
+end
+
+local function toGroup(text)
+  local ch = groupChannel()
+  if ch then enqueue(text, ch) end
+end
+
+local function toPlayer(name, text) enqueue(text, "WHISPER", name) end
+local function toOwner(text) if db.guild then toPlayer(db.guild.owner, text) end end
+
+-- one message per tick keeps us well below the addon message throttle
+function G.pump(el)
+  sendClock = sendClock + el
+  if sendClock < 0.1 then return end
+  sendClock = 0
+  local item = table.remove(sendQueue, 1)
+  if item then SendAddonMessage(PREFIX, item[1], item[2], item[3]) end
+end
+
+-- owner: send the council list and the alt links (target nil = whole group)
+local function sendCouncil(target)
+  local function send(t) if target then toPlayer(target, t) else toGroup(t) end end
+  send("CL")
+  for m in pairs(db.guild.council) do send("CM^" .. m) end
+  for a, m in pairs(db.alts) do send("CA^" .. a .. "^" .. m) end
+end
+
+function G.sync()
+  if isOwner() then sendCouncil() end
+end
+
+local function linkFor(id, name, q)
+  local col = QUALITY_HEX[q] or QUALITY_HEX[4]
+  return "|c" .. col .. "|Hitem:" .. id .. ":0:0:0:0:0:0:0:80|h[" .. name .. "]|h|r"
+end
+
+-- owner: one round per item and vote; the round id changes on every (re-)vote
+local function sendRound(e, target)
+  local r = e.round
+  local id = e.link:match("item:(%d+)") or "0"
+  local name = e.link:match("%[(.-)%]") or "?"
+  local text = "RS^" .. r.rid .. "^" .. id .. "^" .. name .. "^" .. (e.q or 4) .. "^" .. table.concat(r.cands, ",")
+  if target then toPlayer(target, text) else toGroup(text) end
+end
+
+-- counts per candidate; a tie or no votes gives no best candidate
+local function tally(r)
+  local counts, total = {}, 0
+  for _, c in pairs(r.votes) do
+    counts[c] = (counts[c] or 0) + 1
+    total = total + 1
+  end
+  local best, bestN, tie = nil, 0, false
+  for _, c in ipairs(r.cands) do
+    local n = counts[c] or 0
+    if n > bestN then best, bestN, tie = c, n, false
+    elseif n == bestN and n > 0 then tie = true end
+  end
+  return { counts = counts, total = total, council = councilSize(), best = (not tie) and best or nil, tie = tie }
+end
+
+local function ready(r, t)
+  return r.closed or t.total >= t.council
+end
+
+-- owner: a vote arrives; one vote per main, a later vote replaces the earlier one
+local function ownerVote(voter, rid, cand)
+  local e
+  for _, x in ipairs(db.entries) do
+    if x.round and x.round.rid == rid and x.state == "council" then e = x break end
+  end
+  if not e or e.round.closed or e.round.result then return end
+  local main = mainOf(voter)
+  if not db.guild.council[main] or not contains(e.round.cands, cand) then return end
+  e.round.votes[main] = cand
+  refresh()
+end
+
+function G.roundText(e)
+  local r = e.round
+  if not r then return nil end
+  if r.result then return "|cff40ff40Winner: " .. r.result .. "|r" end
+  local t = tally(r)
+  if t.tie then return "|cffff8000Tie - re-vote|r" end
+  if t.best and ready(r, t) then return "|cff40ff40Winner: " .. t.best .. "|r (ready)" end
+  return "Votes " .. t.total .. "/" .. t.council
+end
+
+-- owner: start a vote for the posted candidates (also used for re-votes)
+function G.startVote(e)
+  if not isOwner() then return end
+  if not e.posts or next(e.posts) == nil then
+    msg("Nobody has posted an item yet. Players post their item in chat first.")
+    return
+  end
+  local seen, cands = {}, {}
+  for poster in pairs(e.posts) do
+    local m = mainOf(poster)
+    if not seen[m] then seen[m] = true tinsert(cands, m) end
+  end
+  table.sort(cands)
+  while #cands > 12 do table.remove(cands) end
+  db.guild.seq = (db.guild.seq or 0) + 1
+  e.round = { rid = tostring(db.guild.seq), cands = cands, votes = {} }
+  guildRound = { rid = e.round.rid, link = e.link, cands = cands, owner = true }
+  sendRound(e)
+  msg("Vote started for " .. e.link .. " with " .. #cands .. " candidate(s).")
+  if isCouncil(me()) then G.showVote() end
+  refresh()
+end
+
+-- owner: close the vote, the majority so far counts
+function G.closeVote(e)
+  if not isOwner() or not e.round or e.round.closed then return end
+  e.round.closed = true
+  toGroup("RC^" .. e.round.rid)
+  if guildRound and guildRound.rid == e.round.rid then guildRound.closed = true end
+  G.refreshVote()
+  refresh()
+end
+
+-- owner: announce the winner, which also assigns the item
+function G.announceWinner(e)
+  local r = e.round
+  if not isOwner() or not r or r.result then return end
+  local t = tally(r)
+  if not t.best then
+    msg("No clear winner (no votes or a tie). Start a re-vote.")
+    return
+  end
+  if not ready(r, t) then
+    msg("Not all council members have voted yet. Close the vote to use the current majority.")
+    return
+  end
+  r.result = t.best
+  toGroup("RE^" .. r.rid .. "^" .. t.best)
+  if guildRound and guildRound.rid == r.rid then guildRound.result = t.best end
+  assign(e, t.best)
+  G.refreshVote()
+  refresh()
+end
+
+-- council member: the vote window
+local function castVote(cand)
+  if not guildRound or guildRound.closed or guildRound.result then return end
+  guildRound.myVote = cand
+  if guildRound.owner then ownerVote(me(), guildRound.rid, cand)
+  else toOwner("V^" .. guildRound.rid .. "^" .. cand) end
+  G.refreshVote()
+end
+
+function G.refreshVote()
+  if not voteFrame or not guildRound then return end
+  voteFrame.title:SetText(guildRound.link)
+  local s
+  if guildRound.result then s = "|cff40ff40Winner: " .. guildRound.result .. "|r"
+  elseif guildRound.closed then s = "|cffff8000Vote closed.|r"
+  elseif guildRound.myVote then s = "Your vote: |cff40ff40" .. guildRound.myVote .. "|r (click another to change)"
+  else s = "Click a candidate. One vote each." end
+  voteFrame.status:SetText(s)
+  for i, b in ipairs(voteFrame.cands) do
+    local c = guildRound.cands[i]
+    if c then
+      b.cand = c
+      b:SetText((c == guildRound.myVote and "> " or "") .. c)
+      b:Show()
+      if guildRound.result or guildRound.closed then b:Disable() else b:Enable() end
+    else
+      b:Hide()
+    end
+  end
+end
+
+local function createVoteFrame()
+  voteFrame = CreateFrame("Frame", "LootLedgerVote", UIParent)
+  voteFrame:SetWidth(270); voteFrame:SetHeight(92 + 8 * 26)
+  voteFrame:SetPoint("CENTER", 0, 140)
+  voteFrame:SetFrameStrata("DIALOG")
+  voteFrame:SetBackdrop(PANEL_BACKDROP)
+  voteFrame:SetBackdropColor(0, 0, 0, 0.9)
+  voteFrame:SetMovable(true); voteFrame:EnableMouse(true); voteFrame:RegisterForDrag("LeftButton")
+  voteFrame:SetScript("OnDragStart", voteFrame.StartMoving)
+  voteFrame:SetScript("OnDragStop", voteFrame.StopMovingOrSizing)
+  voteFrame.title = voteFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  voteFrame.title:SetPoint("TOPLEFT", 12, -12); voteFrame.title:SetWidth(246); voteFrame.title:SetJustifyH("LEFT")
+  voteFrame.status = voteFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  voteFrame.status:SetPoint("TOPLEFT", 12, -32); voteFrame.status:SetWidth(246); voteFrame.status:SetJustifyH("LEFT")
+  voteFrame.cands = {}
+  for i = 1, 8 do
+    local b = CreateFrame("Button", nil, voteFrame, "UIPanelButtonTemplate")
+    b:SetWidth(230); b:SetHeight(22)
+    b:SetPoint("TOPLEFT", 18, -58 - (i - 1) * 26)
+    b:SetScript("OnClick", function(self) castVote(self.cand) end)
+    b:Hide()
+    voteFrame.cands[i] = b
+  end
+  local close = CreateFrame("Button", nil, voteFrame, "UIPanelButtonTemplate")
+  close:SetWidth(70); close:SetHeight(20)
+  close:SetPoint("BOTTOMRIGHT", -12, 10)
+  close:SetText("Close")
+  close:SetScript("OnClick", function() voteFrame:Hide() end)
+  voteFrame:Hide()
+end
+
+function G.showVote()
+  if not voteFrame then createVoteFrame() end
+  G.refreshVote()
+  voteFrame:Show()
+end
+
+-- addon messages from the owner and from council members
+local function onAddon(prefix, text, channel, sender)
+  if prefix ~= PREFIX or not sender or not db.guild then return end
+  sender = stripRealm(sender)
+  local p = splitBy(text, "^")
+  local op = p[1]
+  if op == "Q" then
+    if isOwner() then
+      db.guild.joined = db.guild.joined or {}
+      if not isCouncil(sender) then
+        db.guild.joined[sender] = true
+        msg(sender .. " joined the guild. Add them to the Loot Council in the Guild tab.")
+        refresh()
+      end
+      sendCouncil(sender)
+      for _, e in ipairs(db.entries) do
+        if e.round and e.state == "council" and not e.round.closed and not e.round.result then
+          sendRound(e, sender)
+        end
+      end
+    end
+    return
+  end
+  if op == "V" then
+    if isOwner() then ownerVote(sender, p[2], p[3]) end
+    return
+  end
+  if sender == me() then return end            -- our own group messages
+  if sender ~= db.guild.owner then return end   -- everything else comes from the owner only
+  if op == "CL" then
+    db.guild.council = {}
+  elseif op == "CM" then
+    db.guild.council[p[2]] = true
+  elseif op == "CA" then
+    db.alts[p[2]] = p[3]
+  elseif op == "RS" then
+    guildRound = {
+      rid = p[2], link = linkFor(p[3], p[4], tonumber(p[5])), cands = splitBy(p[6] or "", ","), owner = false,
+    }
+    if isCouncil(me()) then G.showVote() end
+  elseif op == "RC" then
+    if guildRound and guildRound.rid == p[2] then
+      guildRound.closed = true
+      G.refreshVote()
+    end
+  elseif op == "RE" then
+    if guildRound and guildRound.rid == p[2] then
+      guildRound.result = p[3]
+      G.refreshVote()
+    end
+  end
+  refresh()
+end
+G.onAddon = onAddon
+
+-- guild commands
+function G.create(name)
+  if db.guild then msg("You are already in a guild. Use /ll guild leave first.") return end
+  if name:find(":") or name:find("%^") then msg("The guild name must not contain ':' or '^'.") return end
+  db.guild = { name = name, owner = mainOf(me()), council = {}, seq = 0 }
+  msg("Guild " .. name .. " created. Invite code: " .. G.inviteCode())
+  refresh()
+end
+
+function G.inviteCode()
+  return "LL1:" .. db.guild.name .. ":" .. db.guild.owner
+end
+
+-- the join line as text the user can copy (Ctrl+C) and send to someone
+local inviteText = ""
+StaticPopupDialogs["LOOTLEDGER_INVITE"] = {
+  text = "Copy this line (Ctrl+C) and send it to the player:",
+  button1 = CLOSE, hasEditBox = 1, maxLetters = 200,
+  OnShow = function(self)
+    self.editBox:SetText(inviteText)
+    self.editBox:HighlightText()
+    self.editBox:SetFocus()
+  end,
+  EditBoxOnEscapePressed = function(self) self:GetParent():Hide() end,
+  EditBoxOnEnterPressed = function(self) self:GetParent():Hide() end,
+  timeout = 0, whileDead = 1, hideOnEscape = 1,
+}
+
+function G.showInvite()
+  if not db.guild then return end
+  inviteText = "/ll join " .. G.inviteCode()
+  StaticPopup_Show("LOOTLEDGER_INVITE")
+end
+
+function G.join(code)
+  local name, owner = (code or ""):match("^LL1:([^:]+):([^:]+)$")
+  if not name then msg("Invalid invite code. Format: LL1:<Guild>:<Owner>") return end
+  db.guild = { name = name, owner = owner, council = {}, seq = 0 }
+  toOwner("Q")
+  msg("Joined " .. name .. " (owner " .. owner .. "). Waiting for the council list ...")
+  refresh()
+end
+
+function G.setCouncil(name, on)
+  if not isOwner() then msg("Only the guild owner changes the council.") return end
+  local main = mainOf(name)
+  db.guild.council[main] = on and true or nil
+  db.guild.joined = db.guild.joined or {}
+  db.guild.joined[name] = nil
+  db.guild.joined[main] = nil
+  sendCouncil()
+  if on then
+    local target = name ~= main and name or main
+    sendCouncil(target)
+    for _, e in ipairs(db.entries) do
+      if e.round and e.state == "council" and not e.round.closed and not e.round.result then
+        sendRound(e, target)
+      end
+    end
+  end
+  msg(main .. (on and " is now on the Loot Council." or " was removed from the Loot Council."))
+  refresh()
+end
+
+function G.leave()
+  db.guild = nil
+  guildRound = nil
+  msg("You left the guild.")
+  refresh()
+end
+
+
+-- panel for the Guild tab
+function G.panel()
+  if not db.guild then
+    f.pTitle:SetText("No guild yet")
+    setLines({
+      "Create a guild (you become its owner), or join one with an invite code.",
+      "Commands: /ll guild create <Name>   /ll join LL1:<Guild>:<Owner>",
+    })
+    setBtn(1, "Create guild ...", function() StaticPopup_Show("LOOTLEDGER_GUILD") end)
+    for i = 2, 6 do setBtn(i) end
+    return
+  end
+  f.pTitle:SetText(db.guild.name .. "   owner: " .. db.guild.owner .. (isOwner() and " (you)" or ""))
+  setLines({
+    "Loot Council members: " .. councilSize() .. "   (one vote each; alts count for their main)",
+    isOwner() and "Click a joined player to add them, a council member to remove them. Or type a name below."
+      or (isCouncil(me()) and "You are on the Loot Council and can vote." or "You joined. The owner adds you to the Loot Council."),
+    isOwner() and ("Invite code: |cffffd100" .. G.inviteCode() .. "|r  - council members join with /ll join " .. G.inviteCode())
+      or "Council members are listed below. Your vote window opens when a vote starts.",
+  })
+  if isOwner() then
+    setBtn(1, "Add council member ...", function()
+      askName("Name of the council member (main character):", function(n) G.setCouncil(n, true) end)
+    end)
+  else
+    setBtn(1)
+  end
+  setBtn(2, "Leave guild", function() G.leave() end)
+  setBtn(3, "Copy invite link ...", function() G.showInvite() end)
+  for i = 4, 6 do setBtn(i) end
+end
+
+-- detail panel for an item that is in a council vote (owner)
+function G.councilPanel(e)
+  f.pTitle:SetText(e.link .. "  " .. modeText(e) .. "  - |cffffd100Loot Council vote|r")
+  local r = e.round
+  local lines = {}
+  if r then
+    local t = tally(r)
+    local parts = {}
+    for _, c in ipairs(r.cands) do tinsert(parts, c .. " " .. (t.counts[c] or 0)) end
+    lines[#lines + 1] = "Votes " .. t.total .. " of " .. t.council .. " council members:   " ..
+      (#parts > 0 and table.concat(parts, "   ") or "-")
+    lines[#lines + 1] = "Status: " .. (G.roundText(e) or "")
+  else
+    lines[#lines + 1] = "No vote yet. Players post their item in chat, then press 'Start vote'."
+  end
+  for _, l in ipairs(postLines(e)) do
+    if #lines < 8 then lines[#lines + 1] = l end
+  end
+  setLines(lines)
+  setBtn(1, r and "Re-vote" or "Start vote", function() G.startVote(e) end)
+  local open = r and not r.closed and not r.result
+  setBtn(2, open and "Close vote" or nil, function() G.closeVote(e) end)
+  local t = r and tally(r)
+  local canAnnounce = r and not r.result and t.best and ready(r, t)
+  setBtn(3, canAnnounce and "Announce winner" or nil, function() G.announceWinner(e) end)
+  setBtn(4, "Assign ...", function() showMenu(assignItems(e)) end)
+  setBtn(5, "Reset", function() resetEntry(e) refresh() end)
+  setBtn(6)
+end
+
+StaticPopupDialogs["LOOTLEDGER_GUILD"] = {
+  text = "Name of your guild (for example ShadowHearts):", button1 = ACCEPT, button2 = CANCEL,
+  hasEditBox = 1, maxLetters = 32,
+  OnAccept = function(self)
+    local n = (self.editBox:GetText() or ""):match("^%s*(.-)%s*$")
+    if n ~= "" then G.create(n) end
+  end,
+  EditBoxOnEnterPressed = function(self)
+    local n = (self:GetText() or ""):match("^%s*(.-)%s*$")
+    if n ~= "" then G.create(n) end
+    self:GetParent():Hide()
+  end,
+  timeout = 0, whileDead = 1, hideOnEscape = 1,
+}
+
+---------------------------------------------------------------------
 -- Events & slash commands
 ---------------------------------------------------------------------
 local function migrate()
@@ -2218,7 +2756,7 @@ end
 
 local ev = CreateFrame("Frame")
 ev:RegisterEvent("ADDON_LOADED")
-ev:SetScript("OnEvent", function(self, event, a1, a2)
+ev:SetScript("OnEvent", function(self, event, a1, a2, a3, a4)
   if event == "ADDON_LOADED" and a1 == ADDON then
     LootLedgerDB = LootLedgerDB or {}
     db = LootLedgerDB
@@ -2242,6 +2780,7 @@ ev:SetScript("OnEvent", function(self, event, a1, a2)
     self:RegisterEvent("CHAT_MSG_GUILD")
     self:RegisterEvent("GUILD_ROSTER_UPDATE")
     self:RegisterEvent("RAID_ROSTER_UPDATE")
+    self:RegisterEvent("CHAT_MSG_ADDON")
     self:RegisterEvent("TRADE_SHOW")
     self:RegisterEvent("TRADE_ACCEPT_UPDATE")
     self:RegisterEvent("UI_INFO_MESSAGE")
@@ -2255,6 +2794,7 @@ ev:SetScript("OnEvent", function(self, event, a1, a2)
       or event == "CHAT_MSG_PARTY" or event == "CHAT_MSG_GUILD" then onChatPost(a1, a2)
   elseif event == "GUILD_ROSTER_UPDATE" then updateGuild()
   elseif event == "RAID_ROSTER_UPDATE" then scanRaidClasses()
+  elseif event == "CHAT_MSG_ADDON" then G.onAddon(a1, a2, a3, a4)
   elseif event == "TRADE_SHOW" then
     trade.target = UnitName("NPC"); trade.items = nil
   elseif event == "TRADE_ACCEPT_UPDATE" then
@@ -2269,6 +2809,7 @@ ev:SetScript("OnEvent", function(self, event, a1, a2)
     if a1 == ERR_TRADE_COMPLETE then onTradeComplete() end
   end
 end)
+ev:SetScript("OnUpdate", function(self, el) G.pump(el) end)
 
 SLASH_LOOTLEDGER1 = "/ll"
 SLASH_LOOTLEDGER2 = "/lootledger"
@@ -2314,6 +2855,20 @@ SlashCmdList["LOOTLEDGER"] = function(input)
       for m in pairs(db.core) do msg("core: " .. m) any = true end
       if not any then msg("No core members. Usage: /ll core <name> (toggles)") end
     end
+  elseif cmd == "join" then G.join(rest)
+  elseif cmd == "guild" then
+    local sub, arg = rest:match("^(%S*)%s*(.-)$")
+    if sub == "create" and arg ~= "" then G.create(arg)
+    elseif sub == "invite" and db.guild then G.showInvite()
+    elseif sub == "leave" then G.leave()
+    else msg(db.guild and ("Guild " .. db.guild.name .. ", owner " .. db.guild.owner) or "No guild. /ll guild create <Name> or /ll join <code>") end
+  elseif cmd == "council" then
+    local sub, arg = rest:match("^(%S*)%s*(.-)$")
+    if sub == "add" and arg ~= "" then G.setCouncil(arg, true)
+    elseif sub == "remove" and arg ~= "" then G.setCouncil(arg, false)
+    else msg("Usage: /ll council add|remove <name>") end
+  elseif cmd == "vote" then
+    if guildRound then G.showVote() else msg("No vote is open.") end
   else
     msg("/ll | home | add [item] | import [undo] | on | off | minimap | quality N | scope 25|all | alt <alt> <main> | core <name>")
   end
